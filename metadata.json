@@ -1,0 +1,6 @@
+{
+  "name": "Vantage Play – Multi-Player Control",
+  "description": "Multi-player video discovery, player management and playback monitoring platform by Vantage Talent Search Global.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
