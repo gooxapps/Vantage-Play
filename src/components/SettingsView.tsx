@@ -190,9 +190,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) => handleChange('playbackMode', e.target.value)}
               className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
+              <option value="Built-in Dashboard Player">Built-in Dashboard Player (Default)</option>
               <option value="Chrome Tabs">Chrome Tabs</option>
               <option value="Separate Chrome Windows">Separate Chrome Windows</option>
-              <option value="Built-in Dashboard Player">Built-in Dashboard Player</option>
             </select>
           </div>
 

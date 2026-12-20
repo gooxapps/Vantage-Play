@@ -12,7 +12,7 @@ export const initialPlayers: Player[] = [
     durationSeconds: 0,
     currentSeconds: 0,
     progressPercent: 0,
-    playbackMode: 'Chrome Tabs',
+    playbackMode: 'Built-in Dashboard Player',
     queueIndex: 0,
     completedCount: 0,
     failedCount: 0,
@@ -27,8 +27,8 @@ export const initialEvents: RecentEvent[] = [];
 export const initialHistory: PlaybackHistoryRecord[] = [];
 
 export const initialSettings: AppSettings = {
-  playbackMode: 'Chrome Tabs',
-  playerCount: 1,
+  playbackMode: 'Built-in Dashboard Player',
+  playerCount: 5,
   videoAssignment: 'Sequential',
   videoOrder: 'Random',
   preferredQuality: '144p (Lowest)',

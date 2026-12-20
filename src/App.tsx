@@ -163,6 +163,14 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
+  // Helper for generating player slot names A-Z, AA-ZZ
+  const getPlayerName = (index: number): string => {
+    if (index < 26) return `Player ${String.fromCharCode(65 + index)}`;
+    const first = String.fromCharCode(65 + Math.floor(index / 26) - 1);
+    const second = String.fromCharCode(65 + (index % 26));
+    return `Player ${first}${second}`;
+  };
+
   // Automatic Queue Generation & Sequential Assignment Engine
   const generateAndAssignQueues = (currentVideos = videos, currentPlayers = players) => {
     const eligibleVideos = currentVideos.filter(v => v.included && v.availability === 'Available');
@@ -176,28 +184,27 @@ export default function App() {
       return;
     }
 
-    const shuffleArray = (array: string[]) => {
-      const arr = [...array];
-      for (let i = arr.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-      }
-      return arr;
-    };
-
     const eligibleIds = eligibleVideos.map(v => v.id);
     const newQueues: Record<string, string[]> = {};
 
     currentPlayers.forEach((p, idx) => {
-      const shuffled = shuffleArray(eligibleIds);
-      newQueues[p.id] = shuffled;
-      const assignedVidId = shuffled[idx % shuffled.length];
-      const assignedVid = currentVideos.find(v => v.id === assignedVidId) || eligibleVideos[0];
+      // Create ordered queue starting with this slot's video
+      const q: string[] = [];
+      for (let j = 0; j < eligibleIds.length; j++) {
+        q.push(eligibleIds[(idx + j) % eligibleIds.length]);
+      }
+      newQueues[p.id] = q;
+
+      const assignedVid = eligibleVideos[idx % eligibleVideos.length];
       p.assignedVideoId = assignedVid.id;
       p.assignedVideoTitle = assignedVid.title;
       p.channelName = assignedVid.channelName;
-      p.playbackMode = settings.playbackMode;
+      p.durationSeconds = assignedVid.durationSeconds || 1800;
+      p.playbackMode = settings.playbackMode || 'Built-in Dashboard Player';
       p.queueIndex = 0;
+      if (!p.assignedProxy && proxies.length > 0) {
+        p.assignedProxy = proxies[idx % proxies.length];
+      }
     });
 
     setPlayerQueues(newQueues);
@@ -206,7 +213,74 @@ export default function App() {
     const newEv: RecentEvent = {
       id: `e_${Date.now()}`,
       type: 'assigned',
-      message: `Automatically distributed discovered channel videos sequentially across ${currentPlayers.length} player slots in ${settings.playbackMode} mode.`,
+      message: `Sequentially assigned ${Math.min(eligibleVideos.length, currentPlayers.length)} channel videos across ${currentPlayers.length} player slots in ${settings.playbackMode} mode.`,
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    };
+    setEvents(prev => [newEv, ...prev]);
+  };
+
+  // One-click Auto Assign all channel videos to dedicated Built-in player slots
+  const handleAutoAssignAllToBuiltIn = (overrideVideos?: VideoItem[], autoExpand = true) => {
+    const vids = overrideVideos || videos;
+    const eligibleVideos = vids.filter(v => v.included && v.availability === 'Available');
+    if (eligibleVideos.length === 0) {
+      alert('No eligible videos found in Channel Library. Please connect a YouTube channel first.');
+      return;
+    }
+
+    const targetCount = autoExpand 
+      ? Math.min(Math.max(eligibleVideos.length, players.length), 50)
+      : players.length;
+
+    const updatedPlayers: Player[] = [];
+    const newQueues: Record<string, string[]> = {};
+
+    for (let i = 0; i < targetCount; i++) {
+      const assignedVid = eligibleVideos[i % eligibleVideos.length];
+      const existingPlayer = players[i];
+      const name = existingPlayer ? existingPlayer.name : getPlayerName(i);
+      const id = existingPlayer ? existingPlayer.id : `p_${Date.now()}_${i}`;
+      const proxy = proxies.length > 0 ? proxies[i % proxies.length] : null;
+
+      // Sequential rotating queue for each player
+      const q: string[] = [];
+      for (let j = 0; j < eligibleVideos.length; j++) {
+        q.push(eligibleVideos[(i + j) % eligibleVideos.length].id);
+      }
+      newQueues[id] = q;
+
+      updatedPlayers.push({
+        id,
+        name,
+        assignedVideoId: assignedVid.id,
+        assignedVideoTitle: assignedVid.title,
+        channelName: assignedVid.channelName,
+        status: existingPlayer?.status === 'Playing' ? 'Playing' : 'Waiting',
+        durationSeconds: assignedVid.durationSeconds || 1800,
+        currentSeconds: existingPlayer ? existingPlayer.currentSeconds : 0,
+        progressPercent: existingPlayer ? existingPlayer.progressPercent : 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: existingPlayer ? existingPlayer.completedCount : 0,
+        failedCount: existingPlayer ? existingPlayer.failedCount : 0,
+        skippedCount: existingPlayer ? existingPlayer.skippedCount : 0,
+        assignedProxy: proxy || existingPlayer?.assignedProxy || null
+      });
+    }
+
+    setPlayers(updatedPlayers);
+    setPlayerQueues(newQueues);
+    setSettings(prev => ({
+      ...prev,
+      playbackMode: 'Built-in Dashboard Player',
+      playerCount: updatedPlayers.length
+    }));
+
+    const newEv: RecentEvent = {
+      id: `e_${Date.now()}`,
+      type: 'assigned',
+      message: `Automatically assigned ${Math.min(eligibleVideos.length, targetCount)} channel videos sequentially across ${updatedPlayers.length} player slots in Built-in Dashboard Player mode.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -252,7 +326,43 @@ export default function App() {
   };
 
   const handleUpdateSettings = (newSettings: Partial<AppSettings>) => {
-    setSettings(prev => ({ ...prev, ...newSettings }));
+    setSettings(prev => {
+      const updated = { ...prev, ...newSettings };
+      if (newSettings.playbackMode && newSettings.playbackMode !== prev.playbackMode) {
+        setPlayers(current => current.map(p => ({ ...p, playbackMode: newSettings.playbackMode! })));
+      }
+      if (newSettings.playerCount !== undefined && newSettings.playerCount !== players.length) {
+        const count = newSettings.playerCount;
+        if (count > players.length) {
+          const added: Player[] = [];
+          for (let i = players.length; i < count; i++) {
+            const vid = videos.length > 0 ? videos[i % videos.length] : null;
+            const prx = proxies.length > 0 ? proxies[i % proxies.length] : null;
+            added.push({
+              id: `p_${Date.now()}_${i}`,
+              name: getPlayerName(i),
+              assignedVideoId: vid ? vid.id : null,
+              assignedVideoTitle: vid ? vid.title : 'No video assigned',
+              channelName: vid ? vid.channelName : 'Not Connected',
+              status: 'Waiting',
+              durationSeconds: vid?.durationSeconds || 1800,
+              currentSeconds: 0,
+              progressPercent: 0,
+              playbackMode: updated.playbackMode || 'Built-in Dashboard Player',
+              queueIndex: 0,
+              completedCount: 0,
+              failedCount: 0,
+              skippedCount: 0,
+              assignedProxy: prx
+            });
+          }
+          setPlayers(curr => [...curr, ...added]);
+        } else if (count < players.length && count >= 1) {
+          setPlayers(curr => curr.slice(0, count));
+        }
+      }
+      return updated;
+    });
   };
 
   const handleStartPlayback = () => {
@@ -336,7 +446,7 @@ export default function App() {
     setVideos(prev => prev.map(v => ({ ...v, included: include })));
   };
 
-  const handleAddChannel = async (channelUrl: string) => {
+  const handleAddChannel = async (channelUrl: string, autoAssignBuiltIn = true, autoExpandSlots = true) => {
     const res = await fetch(`/api/youtube/channel?q=${encodeURIComponent(channelUrl)}`);
     const data = await res.json();
     if (!res.ok) {
@@ -361,14 +471,16 @@ export default function App() {
       setVideos(updatedVideos);
     }
 
-    if (updatedVideos.length > 0 && players.length > 0) {
+    if (autoAssignBuiltIn && updatedVideos.length > 0) {
+      handleAutoAssignAllToBuiltIn(updatedVideos, autoExpandSlots);
+    } else if (updatedVideos.length > 0 && players.length > 0) {
       generateAndAssignQueues(updatedVideos, players);
     }
 
     const newEv: RecentEvent = {
       id: `e_${Date.now()}`,
       type: 'assigned',
-      message: `Connected channel "${newChannel.title}" and auto-assigned videos to player slots in ${settings.playbackMode} mode.`,
+      message: `Connected channel "${newChannel.title}" and auto-assigned ${updatedVideos.length} videos to player slots in ${autoAssignBuiltIn ? 'Built-in Dashboard Player' : settings.playbackMode} mode.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -485,6 +597,8 @@ export default function App() {
               onAddChannel={handleAddChannel}
               onRemoveChannel={handleRemoveChannel}
               onRefreshChannel={handleRefreshChannel}
+              onAutoAssignAllToBuiltIn={() => handleAutoAssignAllToBuiltIn()}
+              onNavigateTab={setActiveTab}
             />
           )}
 

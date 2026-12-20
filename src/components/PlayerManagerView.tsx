@@ -14,7 +14,14 @@ import {
   Info, 
   Globe, 
   Upload,
-  ArrowRight
+  ArrowRight,
+  Maximize2,
+  Volume2,
+  VolumeX,
+  Zap,
+  Grid,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { Player, VideoItem, AppSettings, PlaybackMode, ProxyItem } from '../types';
 import { BuiltInPlayerModal } from './BuiltInPlayerModal';
@@ -44,10 +51,19 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
   const [editName, setEditName] = useState('');
   const [activeBuiltInPlayer, setActiveBuiltInPlayer] = useState<Player | null>(null);
   const [showExtensionGuide, setShowExtensionGuide] = useState(false);
+  const [showMultiGrid, setShowMultiGrid] = useState<boolean>(false);
+  const [gridMuted, setGridMuted] = useState<boolean>(true);
 
   const triggerAction = (actionName: string) => {
     setActionMessage(`${actionName} executed successfully.`);
     setTimeout(() => setActionMessage(null), 3500);
+  };
+
+  const getPlayerLabel = (index: number): string => {
+    if (index < 26) return `Player ${String.fromCharCode(65 + index)}`;
+    const first = String.fromCharCode(65 + Math.floor(index / 26) - 1);
+    const second = String.fromCharCode(65 + (index % 26));
+    return `Player ${first}${second}`;
   };
 
   const handleAddPlayer = () => {
@@ -55,20 +71,24 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
       alert('Maximum management limit of 100 players reached.');
       return;
     }
-    const nextLetter = String.fromCharCode(65 + players.length);
-    const assignedProxy = proxies.length > 0 ? proxies[players.length % proxies.length] : null;
+    const nextIndex = players.length;
+    const name = getPlayerLabel(nextIndex);
+
+    // Pick the next video sequentially instead of repeating video 0
+    const assignedVid = videos.length > 0 ? videos[nextIndex % videos.length] : null;
+    const assignedProxy = proxies.length > 0 ? proxies[nextIndex % proxies.length] : null;
 
     const newPlayer: Player = {
-      id: `p_${Date.now()}`,
-      name: `Player ${nextLetter}`,
-      assignedVideoId: videos[0]?.id || null,
-      assignedVideoTitle: videos[0]?.title || 'No video assigned',
-      channelName: videos[0]?.channelName || 'Not Connected',
+      id: `p_${Date.now()}_${nextIndex}`,
+      name,
+      assignedVideoId: assignedVid ? assignedVid.id : null,
+      assignedVideoTitle: assignedVid ? assignedVid.title : 'No video assigned',
+      channelName: assignedVid ? assignedVid.channelName : 'Not Connected',
       status: 'Waiting',
-      durationSeconds: 1800,
+      durationSeconds: assignedVid?.durationSeconds || 1800,
       currentSeconds: 0,
       progressPercent: 0,
-      playbackMode: settings.playbackMode,
+      playbackMode: 'Built-in Dashboard Player',
       queueIndex: 0,
       completedCount: 0,
       failedCount: 0,
@@ -76,6 +96,45 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
       assignedProxy
     };
     onUpdatePlayers([...players, newPlayer]);
+    triggerAction(`Added ${name} assigned to "${assignedVid?.title || 'next video'}" in Built-in Player mode.`);
+  };
+
+  const handleAutoAssignAllVideos = () => {
+    const eligibleVideos = videos.filter(v => v.included && v.availability === 'Available');
+    if (eligibleVideos.length === 0) {
+      alert('No eligible videos found in Channel Library. Please connect a YouTube channel first.');
+      return;
+    }
+
+    const count = eligibleVideos.length;
+    const newPlayers: Player[] = [];
+
+    for (let i = 0; i < count; i++) {
+      const vid = eligibleVideos[i];
+      const name = getPlayerLabel(i);
+      const proxy = proxies.length > 0 ? proxies[i % proxies.length] : null;
+
+      newPlayers.push({
+        id: `p_${Date.now()}_${i}`,
+        name,
+        assignedVideoId: vid.id,
+        assignedVideoTitle: vid.title,
+        channelName: vid.channelName,
+        status: 'Waiting',
+        durationSeconds: vid.durationSeconds || 1800,
+        currentSeconds: 0,
+        progressPercent: 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        assignedProxy: proxy
+      });
+    }
+
+    onUpdatePlayers(newPlayers);
+    triggerAction(`Auto-assigned all ${count} channel videos across ${count} dedicated player slots in Built-in Player mode!`);
   };
 
   const handleRemovePlayer = (id: string) => {
@@ -90,7 +149,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
     onUpdatePlayers(players.map(p => {
       if (p.id !== id) return p;
       if (field === 'assignedVideoId') {
-        const selectedVideo = videos.find(v => v.id === value);
+        const selectedVideo = videos.find(v => v.id === value || v.videoId === value);
         return {
           ...p,
           assignedVideoId: value,
@@ -104,8 +163,9 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
 
   const handleOpenTabsInChrome = () => {
     const urls = players.map(p => {
-      const v = videos.find(vid => vid.id === p.assignedVideoId);
-      const vidId = v ? v.videoId : 'dQw4w9WgXcQ';
+      const v = videos.find(vid => vid.id === p.assignedVideoId || vid.videoId === p.assignedVideoId);
+      const rawId = v ? v.videoId : (p.assignedVideoId || '').replace(/^v_/, '');
+      const vidId = rawId || 'dQw4w9WgXcQ';
       return `https://www.youtube.com/watch?v=${vidId}`;
     });
 
@@ -119,12 +179,23 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
 
   const handleOpenWindowsInChrome = () => {
     const urls = players.map(p => {
-      const v = videos.find(vid => vid.id === p.assignedVideoId);
-      const vidId = v ? v.videoId : 'dQw4w9WgXcQ';
+      const v = videos.find(vid => vid.id === p.assignedVideoId || vid.videoId === p.assignedVideoId);
+      const rawId = v ? v.videoId : (p.assignedVideoId || '').replace(/^v_/, '');
+      const vidId = rawId || 'dQw4w9WgXcQ';
       return `https://www.youtube.com/watch?v=${vidId}`;
     });
     triggerAction(`Opened ${urls.length} independent Chrome windows with assigned proxies`);
   };
+
+  // Helper to extract clean youtube ID
+  const getCleanYoutubeId = (assignedVideoId: string | null) => {
+    if (!assignedVideoId) return 'dQw4w9WgXcQ';
+    const v = videos.find(item => item.id === assignedVideoId || item.videoId === assignedVideoId);
+    if (v && v.videoId) return v.videoId;
+    return assignedVideoId.replace(/^v_/, '') || 'dQw4w9WgXcQ';
+  };
+
+  const eligibleVideoCount = videos.filter(v => v.included && v.availability === 'Available').length;
 
   return (
     <div className="space-y-6">
@@ -136,26 +207,49 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
           </div>
           <div>
             <h3 className="text-lg font-bold text-slate-900">Player Manager & Multi-Location Playback</h3>
-            <p className="text-xs text-slate-500">Configure player slots, assign dedicated proxies for location-based playback, and manage Chrome integration.</p>
+            <p className="text-xs text-slate-500">Configure player slots, assign dedicated proxies for location-based playback, and manage Built-in or Chrome players.</p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {eligibleVideoCount > 0 && (
+            <button
+              onClick={handleAutoAssignAllVideos}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-all"
+              title="Automatically create slots for all channel videos and assign them in Built-in mode"
+            >
+              <Zap className="w-3.5 h-3.5 fill-white" />
+              <span>Auto-Assign All Videos ({eligibleVideoCount})</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => setShowMultiGrid(!showMultiGrid)}
+            className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-all ${
+              showMultiGrid 
+                ? 'bg-blue-700 text-white' 
+                : 'bg-blue-600 hover:bg-blue-700 text-white'
+            }`}
+          >
+            {showMultiGrid ? <EyeOff className="w-3.5 h-3.5" /> : <Grid className="w-3.5 h-3.5" />}
+            <span>{showMultiGrid ? 'Hide Multi-Screen Grid' : 'Live Built-in Player Grid'}</span>
+          </button>
+
           <button
             onClick={() => onNavigateTab('proxies')}
-            className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-all"
+            className="bg-slate-100 hover:bg-slate-200 text-slate-800 px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-1.5 border border-slate-200 transition-all"
           >
-            <Globe className="w-3.5 h-3.5" />
-            <span>Proxy Manager ({proxies.length} loaded)</span>
+            <Globe className="w-3.5 h-3.5 text-cyan-600" />
+            <span>Proxies ({proxies.length})</span>
             <ArrowRight className="w-3 h-3 ml-0.5" />
           </button>
 
           <button
             onClick={() => setShowExtensionGuide(!showExtensionGuide)}
-            className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3.5 py-2.5 rounded-xl text-xs font-semibold border border-slate-200 flex items-center space-x-1.5"
+            className="bg-slate-50 hover:bg-slate-100 text-slate-600 px-3 py-2.5 rounded-xl text-xs font-semibold border border-slate-200 flex items-center space-x-1.5"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Extension Guide</span>
+            <span>Extension</span>
           </button>
         </div>
       </div>
@@ -183,17 +277,104 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
         </div>
       )}
 
+      {/* LIVE MULTI-SCREEN BUILT-IN PLAYER GRID */}
+      {showMultiGrid && (
+        <div className="bg-[#0b172a] border border-slate-800 rounded-2xl p-6 text-white space-y-4 shadow-xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-800">
+            <div className="flex items-center space-x-3">
+              <div className="w-8 h-8 rounded-lg bg-blue-600/30 flex items-center justify-center text-cyan-400">
+                <Grid className="w-4 h-4" />
+              </div>
+              <div>
+                <h4 className="font-bold text-sm text-white">Live Built-in Player Multi-Screen Grid</h4>
+                <p className="text-[11px] text-slate-400">Simultaneously viewing active player slots with embedded YouTube players</p>
+              </div>
+            </div>
+
+            <div className="flex items-center space-x-2">
+              <button
+                onClick={() => setGridMuted(!gridMuted)}
+                className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center space-x-1.5 border border-slate-700"
+              >
+                {gridMuted ? <VolumeX className="w-3.5 h-3.5 text-amber-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+                <span>{gridMuted ? 'Muted (Click to Unmute)' : 'Unmuted'}</span>
+              </button>
+              <button
+                onClick={() => setShowMultiGrid(false)}
+                className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-xl text-xs font-semibold border border-slate-700"
+              >
+                Close Multi-Screen
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {players.map((p) => {
+              const cleanVid = getCleanYoutubeId(p.assignedVideoId);
+              return (
+                <div key={p.id} className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+                  {/* Player header */}
+                  <div className="px-3 py-2 bg-slate-950 flex items-center justify-between text-xs">
+                    <div className="flex items-center space-x-2 truncate">
+                      <span className="font-bold text-cyan-400">{p.name}</span>
+                      <span className="text-[11px] text-slate-400 truncate max-w-[150px]">{p.assignedVideoTitle || 'No video'}</span>
+                    </div>
+                    {p.assignedProxy && (
+                      <span className="text-[10px] text-cyan-300 font-mono bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-800/40">
+                        {p.assignedProxy.country?.split(' ')[0] || '🌐'} {p.assignedProxy.host}:{p.assignedProxy.port}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* YouTube IFrame Embed */}
+                  <div className="relative w-full aspect-video bg-black">
+                    <iframe
+                      src={`https://www.youtube-nocookie.com/embed/${cleanVid}?autoplay=1&enablejsapi=1&mute=${gridMuted ? 1 : 0}&rel=0`}
+                      title={p.assignedVideoTitle || p.name}
+                      className="w-full h-full border-0"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                    />
+                  </div>
+
+                  {/* Player footer */}
+                  <div className="px-3 py-2 bg-slate-950/80 flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400">{p.channelName || 'YouTube Channel'}</span>
+                    <button
+                      onClick={() => setActiveBuiltInPlayer(p)}
+                      className="text-cyan-400 hover:text-cyan-300 font-semibold flex items-center space-x-1"
+                    >
+                      <Maximize2 className="w-3 h-3" />
+                      <span>Enlarge</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Control Actions & Slot Adder */}
       <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center space-x-3">
           <span className="text-xs font-bold text-slate-700">Active Slots: {players.length}</span>
           <button
             onClick={handleAddPlayer}
-            className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-xs"
+            className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
           >
             <Plus className="w-4 h-4" />
-            <span>Add Player Slot</span>
+            <span>Add Player Slot (Next Video)</span>
           </button>
+          {eligibleVideoCount > 0 && (
+            <button
+              onClick={handleAutoAssignAllVideos}
+              className="bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1 transition-colors"
+            >
+              <Zap className="w-3 h-3" />
+              <span>Fill All Videos ({eligibleVideoCount})</span>
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

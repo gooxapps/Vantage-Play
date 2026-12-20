@@ -11,7 +11,11 @@ import {
   ExternalLink,
   AlertCircle,
   CheckSquare,
-  Square
+  Square,
+  Play,
+  MonitorPlay,
+  Zap,
+  Check
 } from 'lucide-react';
 import { VideoItem, ConnectedChannel } from '../types';
 
@@ -20,9 +24,11 @@ interface ChannelLibraryViewProps {
   channels: ConnectedChannel[];
   onToggleInclude: (id: string) => void;
   onSelectAll: (include: boolean) => void;
-  onAddChannel: (channelUrl: string) => Promise<void>;
+  onAddChannel: (channelUrl: string, autoAssignBuiltIn?: boolean, autoExpandSlots?: boolean) => Promise<void>;
   onRemoveChannel: (channelId: string) => void;
   onRefreshChannel: (channelId: string) => Promise<void>;
+  onAutoAssignAllToBuiltIn?: () => void;
+  onNavigateTab?: (tab: string) => void;
 }
 
 export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
@@ -32,7 +38,9 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
   onSelectAll,
   onAddChannel,
   onRemoveChannel,
-  onRefreshChannel
+  onRefreshChannel,
+  onAutoAssignAllToBuiltIn,
+  onNavigateTab
 }) => {
   const [inputUrl, setInputUrl] = useState('');
   const [filterCategory, setFilterCategory] = useState<string>('All');
@@ -43,6 +51,10 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  // Auto-assign options
+  const [autoAssignBuiltIn, setAutoAssignBuiltIn] = useState<boolean>(true);
+  const [autoExpandSlots, setAutoExpandSlots] = useState<boolean>(true);
+
   const handleConnectChannel = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputUrl.trim()) return;
@@ -51,13 +63,21 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
     setSuccessMessage(null);
 
     try {
-      await onAddChannel(inputUrl.trim());
-      setSuccessMessage(`Channel connected and videos discovered successfully.`);
+      await onAddChannel(inputUrl.trim(), autoAssignBuiltIn, autoExpandSlots);
+      setSuccessMessage(`Channel connected, videos discovered, and automatically assigned to player slots in Built-in Player mode!`);
       setInputUrl('');
     } catch (err: any) {
       setErrorMessage(err.message || 'Failed to connect channel. Please check the URL or API configuration.');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleTriggerAutoAssign = () => {
+    if (onAutoAssignAllToBuiltIn) {
+      onAutoAssignAllToBuiltIn();
+      setSuccessMessage('Successfully assigned all eligible channel videos to player slots using Built-in Player mode!');
+      setTimeout(() => setSuccessMessage(null), 4000);
     }
   };
 
@@ -82,50 +102,104 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
     return 0;
   });
 
+  const includedCount = videos.filter(v => v.included && v.availability === 'Available').length;
+
   return (
     <div className="space-y-6">
-      {/* 1. Channel Connection Banner */}
-      <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-        <div className="flex items-center space-x-3 mb-4">
-          <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
-            <Library className="w-5 h-5" />
+      {/* 1. Channel Connection Banner with Auto-Assign Built-in Option */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center space-x-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+              <Library className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-lg font-bold text-slate-900">YouTube Channel Library & Discovery</h3>
+              <p className="text-xs text-slate-500">Paste any YouTube channel link, handle (e.g. @EmmanuelKennyAdvisors), or ID for automatic video discovery.</p>
+            </div>
           </div>
-          <div>
-            <h3 className="text-lg font-bold text-slate-900">YouTube Channel Library & Discovery</h3>
-            <p className="text-xs text-slate-500">Paste YouTube channel URLs, channel IDs, or handles (e.g. @VantageTalent) for automatic video discovery.</p>
-          </div>
+
+          {videos.length > 0 && onAutoAssignAllToBuiltIn && (
+            <button
+              onClick={handleTriggerAutoAssign}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs transition-all whitespace-nowrap self-start sm:self-auto"
+            >
+              <Zap className="w-3.5 h-3.5 fill-white" />
+              <span>Assign All ({includedCount}) to Built-in Players</span>
+            </button>
+          )}
         </div>
 
-        <form onSubmit={handleConnectChannel} className="flex flex-col sm:flex-row gap-3">
-          <input
-            type="text"
-            placeholder="Paste YouTube channel URL, ID or handle (e.g. @VantageTalentSearch)"
-            value={inputUrl}
-            onChange={(e) => setInputUrl(e.target.value)}
-            disabled={isLoading}
-            className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium disabled:opacity-50"
-          />
-          <button
-            type="submit"
-            disabled={isLoading}
-            className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-6 py-2.5 rounded-xl text-sm flex items-center justify-center space-x-2 transition-all shadow-md shadow-blue-600/20 disabled:opacity-50"
-          >
-            {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-            <span>{isLoading ? 'Discovering...' : 'Add & Discover Channel'}</span>
-          </button>
+        <form onSubmit={handleConnectChannel} className="space-y-3">
+          <div className="flex flex-col sm:flex-row gap-3">
+            <input
+              type="text"
+              placeholder="Paste YouTube channel URL, ID or handle (e.g. https://www.youtube.com/@EmmanuelKennyAdvisors/shorts)"
+              value={inputUrl}
+              onChange={(e) => setInputUrl(e.target.value)}
+              disabled={isLoading}
+              className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium disabled:opacity-50"
+            />
+            <button
+              type="submit"
+              disabled={isLoading}
+              className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-6 py-2.5 rounded-xl text-sm flex items-center justify-center space-x-2 transition-all shadow-md shadow-blue-600/20 disabled:opacity-50"
+            >
+              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+              <span>{isLoading ? 'Discovering...' : 'Add & Connect Channel'}</span>
+            </button>
+          </div>
+
+          {/* Automatic Built-in Player Assignment Options */}
+          <div className="bg-slate-50/80 border border-slate-200/80 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <label className="flex items-center space-x-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoAssignBuiltIn}
+                onChange={(e) => setAutoAssignBuiltIn(e.target.checked)}
+                className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500"
+              />
+              <span className="font-semibold text-slate-800">
+                Automatically assign all discovered videos to player slots in <span className="text-blue-600 font-bold">Built-in Player mode</span> upon connection
+              </span>
+            </label>
+
+            {autoAssignBuiltIn && (
+              <label className="flex items-center space-x-2 cursor-pointer text-slate-600 pl-6 sm:pl-0">
+                <input
+                  type="checkbox"
+                  checked={autoExpandSlots}
+                  onChange={(e) => setAutoExpandSlots(e.target.checked)}
+                  className="w-3.5 h-3.5 text-blue-600 rounded border-slate-300"
+                />
+                <span className="font-medium text-[11px]">Auto-expand player slots if needed to fit all videos</span>
+              </label>
+            )}
+          </div>
         </form>
 
         {errorMessage && (
           <div className="mt-4 bg-rose-50 border border-rose-200 text-rose-800 px-4 py-3 rounded-xl text-xs flex items-center space-x-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
             <span>{errorMessage}</span>
           </div>
         )}
 
         {successMessage && (
-          <div className="mt-4 bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-xl text-xs flex items-center space-x-2">
-            <CheckCircle className="w-4 h-4 shrink-0" />
-            <span>{successMessage}</span>
+          <div className="mt-4 bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-xl text-xs flex items-center justify-between">
+            <div className="flex items-center space-x-2">
+              <CheckCircle className="w-4 h-4 shrink-0 text-emerald-600" />
+              <span className="font-medium">{successMessage}</span>
+            </div>
+            {onNavigateTab && (
+              <button
+                onClick={() => onNavigateTab('players')}
+                className="text-xs font-bold text-emerald-800 hover:underline flex items-center space-x-1 ml-3"
+              >
+                <span>View Players</span>
+                <ExternalLink className="w-3 h-3" />
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -133,7 +207,19 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
       {/* 2. Connected Channels Info Panel */}
       {channels.length > 0 && (
         <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-          <h4 className="font-bold text-slate-900 text-sm mb-4">Connected Channels ({channels.length})</h4>
+          <div className="flex items-center justify-between mb-4">
+            <h4 className="font-bold text-slate-900 text-sm">Connected Channels ({channels.length})</h4>
+            {onAutoAssignAllToBuiltIn && (
+              <button
+                onClick={handleTriggerAutoAssign}
+                className="text-xs font-bold text-blue-600 hover:text-blue-800 flex items-center space-x-1"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>Re-assign All Videos to Built-in Players</span>
+              </button>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {channels.map((ch) => (
               <div key={ch.id} className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-3">
