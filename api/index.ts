@@ -244,6 +244,7 @@ export function createApiApp() {
           customUrl: item.snippet.customUrl || rawQuery,
           subscriberCount: item.statistics.subscriberCount ? Number(item.statistics.subscriberCount).toLocaleString() : 'Public',
           videoCount: item.statistics.videoCount || '0',
+          viewCount: item.statistics.viewCount ? Number(item.statistics.viewCount) : 0,
           uploadsPlaylistId: item.contentDetails.relatedPlaylists.uploads,
           availability: 'Available',
           lastSynced: new Date().toISOString()
@@ -284,7 +285,7 @@ export function createApiApp() {
         return res.json({ mock: false, videos: [], nextPageToken: null });
       }
 
-      const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,status&id=${videoIds.join(',')}&key=${activeKey}`;
+      const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,status,statistics&id=${videoIds.join(',')}&key=${activeKey}`;
       const vResponse = await fetch(detailsUrl);
       const vData = await vResponse.json();
 
@@ -315,7 +316,8 @@ export function createApiApp() {
           category,
           availability: v.status?.uploadStatus === 'processed' ? 'Available' : 'Unavailable',
           included: true,
-          channelName: v.snippet.channelTitle || 'YouTube Channel'
+          channelName: v.snippet.channelTitle || 'YouTube Channel',
+          viewCount: v.statistics?.viewCount ? Number(v.statistics.viewCount) : 0
         };
       });
 

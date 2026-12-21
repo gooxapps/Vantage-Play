@@ -57,6 +57,11 @@ export interface ConnectedChannel {
   customUrl: string;
   subscriberCount: string;
   videoCount: string;
+  viewCount?: number;
+  initialViewCount?: number;
+  isReturningChannel?: boolean;
+  importCount?: number;
+  firstImportedAt?: string;
   uploadsPlaylistId: string;
   availability: string;
   lastSynced: string;
@@ -73,6 +78,35 @@ export interface VideoItem {
   availability: 'Available' | 'Unavailable' | 'Embed Disabled';
   included: boolean;
   channelName: string;
+  channelId?: string;
+  viewCount?: number;
+  initialViewCount?: number;
+}
+
+export interface VideoViewSnapshot {
+  videoId: string;
+  title: string;
+  channelId: string;
+  channelName: string;
+  initialViews: number;
+  initialRecordedAt: string;
+  latestViews: number;
+  latestCheckedAt: string;
+}
+
+export interface ChannelViewSnapshot {
+  channelId: string;
+  title: string;
+  customUrl: string;
+  uploadsPlaylistId: string;
+  subscriberCount: string;
+  videoCount: string;
+  initialViews: number;
+  initialRecordedAt: string;
+  latestViews: number;
+  latestCheckedAt: string;
+  importCount: number;
+  videoSnapshots: Record<string, VideoViewSnapshot>;
 }
 
 export interface RecentEvent {

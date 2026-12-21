@@ -9,9 +9,15 @@ import { QueueView } from './components/QueueView';
 import { PlaybackHistoryView } from './components/PlaybackHistoryView';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
-import { Player, VideoItem, ConnectedChannel, RecentEvent, PlaybackHistoryRecord, AppSettings, ProxyItem } from './types';
+import { Player, VideoItem, ConnectedChannel, RecentEvent, PlaybackHistoryRecord, AppSettings, ProxyItem, ChannelViewSnapshot } from './types';
 import { initialSettings } from './mockData';
 import { pickRandomPlaybackSpeed, syncAudioAndSpeedToWindow, syncPlayerAudioAndSpeed } from './utils/youtubeControl';
+import {
+  loadViewSnapshots,
+  mergeChannelViewSnapshot,
+  resetBaselineSnapshot,
+  deleteChannelSnapshot
+} from './utils/viewTracker';
 
 // Pre-load the user's uploaded 10 Webshare proxies
 const initialWebshareRaw = `45.38.107.97:6014:fipnityt:smf26fi256z9
@@ -30,11 +36,16 @@ const initialLoadedProxies = parseProxyLines(initialWebshareRaw);
 export default function App() {
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [mobileOpen, setMobileOpen] = useState<boolean>(false);
-
-  // Clear any old mock cache on boot
-  useEffect(() => {
-    localStorage.clear();
-  }, []);
+  const [viewSnapshots, setViewSnapshots] = useState<Record<string, ChannelViewSnapshot>>(() => loadViewSnapshots());
+  const [returningChannelAlert, setReturningChannelAlert] = useState<{
+    channelId: string;
+    title: string;
+    importCount: number;
+    viewsBefore: number;
+    viewsAfter: number;
+    videoBeforeTotal: number;
+    videoAfterTotal: number;
+  } | null>(null);
 
   const [proxies, setProxies] = useState<ProxyItem[]>(() => {
     // Pre-populate with user's uploaded Webshare proxies and assign to players
@@ -876,22 +887,44 @@ export default function App() {
       throw new Error(data.error || 'Failed to discover channel. Please verify YouTube API key co-configured in Settings.');
     }
 
-    const newChannel: ConnectedChannel = data.channel;
-    if (channels.some(c => c.id === newChannel.id)) {
-      throw new Error('This channel is already connected to your library.');
-    }
+    const rawChannel: ConnectedChannel = data.channel;
+    const alreadyConnected = channels.some(c => c.id === rawChannel.id);
 
-    const updatedChannels = [newChannel, ...channels];
+    const vRes = await fetch(`/api/youtube/videos?playlistId=${rawChannel.uploadsPlaylistId}`);
+    const vData = await vRes.json();
+    const fetchedVideos: VideoItem[] = vRes.ok && Array.isArray(vData.videos) ? vData.videos : [];
+
+    // Merge into persistent Before/After View Tracker (detects returning channels even after removal)
+    const mergeResult = mergeChannelViewSnapshot(viewSnapshots, rawChannel, fetchedVideos, true);
+    setViewSnapshots(mergeResult.snapshots);
+
+    const trackedChannel = mergeResult.annotatedChannel;
+    const trackedChannelVideos = mergeResult.annotatedVideos;
+
+    const updatedChannels = alreadyConnected
+      ? channels.map(c => c.id === trackedChannel.id ? trackedChannel : c)
+      : [trackedChannel, ...channels];
     setChannels(updatedChannels);
 
-    const vRes = await fetch(`/api/youtube/videos?playlistId=${newChannel.uploadsPlaylistId}`);
-    const vData = await vRes.json();
-    let updatedVideos = videos;
-    if (vRes.ok && vData.videos) {
-      const existingVideoIds = new Set(videos.map(v => v.videoId));
-      const freshVideos = vData.videos.filter((v: VideoItem) => !existingVideoIds.has(v.videoId));
-      updatedVideos = [...freshVideos, ...videos];
-      setVideos(updatedVideos);
+    const trackedByVideoId = new Map(trackedChannelVideos.map(v => [v.videoId, v]));
+    const updatedVideos = [
+      ...trackedChannelVideos,
+      ...videos.filter(v => !trackedByVideoId.has(v.videoId))
+    ];
+    setVideos(updatedVideos);
+
+    if (mergeResult.isReturning) {
+      setReturningChannelAlert({
+        channelId: trackedChannel.id,
+        title: trackedChannel.title,
+        importCount: mergeResult.channelSnapshot.importCount,
+        viewsBefore: mergeResult.channelSnapshot.initialViews,
+        viewsAfter: mergeResult.channelSnapshot.latestViews,
+        videoBeforeTotal: mergeResult.totalVideoBefore,
+        videoAfterTotal: mergeResult.totalVideoAfter
+      });
+    } else {
+      setReturningChannelAlert(null);
     }
 
     if (autoAssignBuiltIn && updatedVideos.length > 0) {
@@ -900,10 +933,13 @@ export default function App() {
       generateAndAssignQueues(updatedVideos, players);
     }
 
+    const deltaSign = mergeResult.channelDelta >= 0 ? '+' : '';
     const newEv: RecentEvent = {
       id: `e_${Date.now()}`,
       type: 'assigned',
-      message: `Connected channel "${newChannel.title}" and auto-assigned ${updatedVideos.length} videos to player slots in ${autoAssignBuiltIn ? 'Built-in Dashboard Player' : settings.playbackMode} mode.`,
+      message: mergeResult.isReturning
+        ? `Returning channel recognized: "${trackedChannel.title}" (Import #${mergeResult.channelSnapshot.importCount}) — Before: ${mergeResult.channelSnapshot.initialViews.toLocaleString()} → After: ${mergeResult.channelSnapshot.latestViews.toLocaleString()} views (${deltaSign}${mergeResult.channelDelta.toLocaleString()}).`
+        : `Connected channel "${trackedChannel.title}" (${mergeResult.channelSnapshot.initialViews.toLocaleString()} baseline views) and assigned ${updatedVideos.length} videos in ${autoAssignBuiltIn ? 'Built-in Dashboard Player' : settings.playbackMode} mode.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -914,7 +950,7 @@ export default function App() {
     const chToRemove = channels.find(c => c.id === channelId);
     setChannels(prev => prev.filter(c => c.id !== channelId));
     if (chToRemove) {
-      setVideos(prev => prev.filter(v => v.channelName !== chToRemove.title));
+      setVideos(prev => prev.filter(v => v.channelId !== channelId && v.channelName !== chToRemove.title));
     }
   };
 
@@ -923,23 +959,34 @@ export default function App() {
     if (!ch) return;
 
     try {
+      const chRes = await fetch(`/api/youtube/channel?q=${encodeURIComponent(ch.id)}`);
+      const chData = await chRes.json();
+      const freshChannel: ConnectedChannel = chRes.ok && chData.channel ? chData.channel : ch;
+
       const vRes = await fetch(`/api/youtube/videos?playlistId=${ch.uploadsPlaylistId}`);
       const vData = await vRes.json();
-      if (vRes.ok && vData.videos) {
-        const existingVideoIds = new Set(videos.map(v => v.videoId));
-        const freshVideos = vData.videos.filter((v: VideoItem) => !existingVideoIds.has(v.videoId));
-        if (freshVideos.length > 0) {
-          const newVids = [...freshVideos, ...videos];
-          setVideos(newVids);
-          generateAndAssignQueues(newVids, players);
-        }
-      }
-      setChannels(prev => prev.map(c => c.id === channelId ? { ...c, lastSynced: new Date().toISOString() } : c));
-      
+      const fetchedVideos: VideoItem[] = vRes.ok && Array.isArray(vData.videos)
+        ? vData.videos
+        : videos.filter(v => v.channelId === ch.id || v.channelName === ch.title);
+
+      const mergeResult = mergeChannelViewSnapshot(viewSnapshots, freshChannel, fetchedVideos, false);
+      setViewSnapshots(mergeResult.snapshots);
+
+      setChannels(prev => prev.map(c => c.id === channelId ? mergeResult.annotatedChannel : c));
+
+      const updatedByVideoId = new Map(mergeResult.annotatedVideos.map(v => [v.videoId, v]));
+      const mergedVideosList = [
+        ...mergeResult.annotatedVideos,
+        ...videos.filter(v => !updatedByVideoId.has(v.videoId) && v.channelId !== channelId && v.channelName !== ch.title)
+      ];
+      setVideos(mergedVideosList);
+      generateAndAssignQueues(mergedVideosList, players);
+
+      const deltaSign = mergeResult.channelDelta >= 0 ? '+' : '';
       const newEv: RecentEvent = {
         id: `e_${Date.now()}`,
         type: 'assigned',
-        message: `Synchronized channel "${ch.title}" successfully.`,
+        message: `Synced "${mergeResult.annotatedChannel.title}" live views — Before: ${mergeResult.channelSnapshot.initialViews.toLocaleString()} → After: ${mergeResult.channelSnapshot.latestViews.toLocaleString()} (${deltaSign}${mergeResult.channelDelta.toLocaleString()}).`,
         timestamp: new Date().toISOString(),
         timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
       };
@@ -948,6 +995,24 @@ export default function App() {
       console.error('Channel synchronization error:', err);
       alert(err.message || 'Channel synchronization failed.');
     }
+  };
+
+  const handleResetChannelBaseline = (channelId: string) => {
+    const next = resetBaselineSnapshot(viewSnapshots, channelId);
+    setViewSnapshots(next);
+    const snap = next[channelId];
+    if (snap) {
+      setChannels(prev => prev.map(c => c.id === channelId ? { ...c, initialViewCount: snap.initialViews } : c));
+      setVideos(prev => prev.map(v => {
+        const vSnap = snap.videoSnapshots[v.videoId];
+        return vSnap ? { ...v, initialViewCount: vSnap.initialViews } : v;
+      }));
+    }
+  };
+
+  const handleDeleteChannelSnapshot = (channelId: string) => {
+    const next = deleteChannelSnapshot(viewSnapshots, channelId);
+    setViewSnapshots(next);
   };
 
   const handleRefreshAll = () => {
@@ -1028,11 +1093,16 @@ export default function App() {
             <ChannelLibraryView 
               videos={videos}
               channels={channels}
+              viewSnapshots={viewSnapshots}
+              returningAlert={returningChannelAlert}
+              onDismissReturningAlert={() => setReturningChannelAlert(null)}
               onToggleInclude={handleToggleIncludeVideo}
               onSelectAll={handleSelectAllVideos}
               onAddChannel={handleAddChannel}
               onRemoveChannel={handleRemoveChannel}
               onRefreshChannel={handleRefreshChannel}
+              onResetBaseline={handleResetChannelBaseline}
+              onDeleteSnapshot={handleDeleteChannelSnapshot}
               onAutoAssignAllToBuiltIn={() => handleAutoAssignAllToBuiltIn()}
               onNavigateTab={setActiveTab}
             />
