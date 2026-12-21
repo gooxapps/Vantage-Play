@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { OverviewDashboard } from './components/OverviewDashboard';
@@ -11,6 +11,7 @@ import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
 import { Player, VideoItem, ConnectedChannel, RecentEvent, PlaybackHistoryRecord, AppSettings, ProxyItem } from './types';
 import { initialSettings } from './mockData';
+import { pickRandomPlaybackSpeed, syncAudioAndSpeedToWindow, syncPlayerAudioAndSpeed } from './utils/youtubeControl';
 
 // Pre-load the user's uploaded 10 Webshare proxies
 const initialWebshareRaw = `45.38.107.97:6014:fipnityt:smf26fi256z9
@@ -60,6 +61,10 @@ export default function App() {
       completedCount: 0,
       failedCount: 0,
       skippedCount: 0,
+      roundsCompleted: 0,
+      volume: 25,
+      isMuted: false,
+      playbackRate: 1,
       assignedProxy: initialLoadedProxies[0]
     },
     {
@@ -77,6 +82,10 @@ export default function App() {
       completedCount: 0,
       failedCount: 0,
       skippedCount: 0,
+      roundsCompleted: 0,
+      volume: 25,
+      isMuted: false,
+      playbackRate: 1,
       assignedProxy: initialLoadedProxies[1]
     },
     {
@@ -94,6 +103,10 @@ export default function App() {
       completedCount: 0,
       failedCount: 0,
       skippedCount: 0,
+      roundsCompleted: 0,
+      volume: 25,
+      isMuted: false,
+      playbackRate: 1,
       assignedProxy: initialLoadedProxies[2]
     },
     {
@@ -111,6 +124,10 @@ export default function App() {
       completedCount: 0,
       failedCount: 0,
       skippedCount: 0,
+      roundsCompleted: 0,
+      volume: 25,
+      isMuted: false,
+      playbackRate: 1,
       assignedProxy: initialLoadedProxies[3]
     },
     {
@@ -128,6 +145,10 @@ export default function App() {
       completedCount: 0,
       failedCount: 0,
       skippedCount: 0,
+      roundsCompleted: 0,
+      volume: 25,
+      isMuted: false,
+      playbackRate: 1,
       assignedProxy: initialLoadedProxies[4]
     }
   ]);
@@ -141,27 +162,419 @@ export default function App() {
     ...initialSettings,
     playbackMode: 'Built-in Dashboard Player',
     playerCount: 5,
-    extensionConnected: false
+    extensionConnected: false,
+    autoRotateOnEnd: true,
+    maxRotationRounds: 50,
+    stopReadingTimeWhenEnded: true,
+    masterVolume: 25,
+    masterMuted: false,
+    randomizeSpeedOnRotate: false
   });
 
-  // Active Playback Timer
+  // Live refs for YouTube postMessage listener so volume/speed sync never goes stale
+  const playersRef = useRef(players);
+  playersRef.current = players;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  // Prevent double-rotation when YouTube fires multiple ended events rapidly
+  const rotatingLockRef = useRef<Record<string, number>>({});
+
+  // Master & Per-Player Audio Volume Controls (Never forces mute when lowering slider to 1%-3%)
+  const handleMasterVolumeChange = (volume: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+    setSettings(prev => ({ ...prev, masterVolume: clamped, masterMuted: false }));
+    setPlayers(prev => {
+      const next = prev.map(p => ({ ...p, volume: clamped, isMuted: false }));
+      next.forEach(p => syncPlayerAudioAndSpeed(p, clamped, false));
+      return next;
+    });
+  };
+
+  const handleMasterMuteToggle = () => {
+    const nextMuted = !settings.masterMuted;
+    setSettings(prev => ({ ...prev, masterMuted: nextMuted }));
+    setPlayers(prev => {
+      const next = prev.map(p => ({ ...p, isMuted: nextMuted }));
+      next.forEach(p => syncPlayerAudioAndSpeed(p, settings.masterVolume, nextMuted));
+      return next;
+    });
+  };
+
+  const handlePlayerVolumeChange = (playerId: string, volume: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+    setPlayers(prev => prev.map(p => {
+      if (p.id !== playerId) return p;
+      const updated = { ...p, volume: clamped, isMuted: false };
+      syncPlayerAudioAndSpeed(updated, settings.masterVolume, false);
+      return updated;
+    }));
+  };
+
+  const handlePlayerMuteToggle = (playerId: string) => {
+    setPlayers(prev => prev.map(p => {
+      if (p.id !== playerId) return p;
+      const nextMuted = !(p.isMuted ?? settings.masterMuted);
+      const updated = { ...p, isMuted: nextMuted };
+      syncPlayerAudioAndSpeed(updated, settings.masterVolume, nextMuted);
+      return updated;
+    }));
+  };
+
+  // Fast-Forward & Random Speed Controls (1x, 1.25x, 1.5x, 2x)
+  const handleSetPlayerSpeed = (playerId: string, rate: number) => {
+    setPlayers(prev => prev.map(p => {
+      if (p.id !== playerId) return p;
+      const updated = { ...p, playbackRate: rate };
+      syncPlayerAudioAndSpeed(updated, settings.masterVolume, settings.masterMuted);
+      return updated;
+    }));
+  };
+
+  const handleRandomizePlayerSpeed = (playerId: string) => {
+    setPlayers(prev => prev.map(p => {
+      if (p.id !== playerId) return p;
+      const nextSpeed = pickRandomPlaybackSpeed(p.playbackRate);
+      const updated = { ...p, playbackRate: nextSpeed };
+      syncPlayerAudioAndSpeed(updated, settings.masterVolume, settings.masterMuted);
+      return updated;
+    }));
+  };
+
+  const handleSetAllSpeed = (rate: number) => {
+    setPlayers(prev => {
+      const next = prev.map(p => ({ ...p, playbackRate: rate }));
+      next.forEach(p => syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted));
+      return next;
+    });
+    const ev: RecentEvent = {
+      id: `e_${Date.now()}`,
+      type: 'assigned',
+      message: `Playback speed set to ${rate}x across all player slots.`,
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    };
+    setEvents(evs => [ev, ...evs.slice(0, 49)]);
+  };
+
+  const handleRandomizeAllSpeeds = () => {
+    const summaryParts: string[] = [];
+    setPlayers(prev => {
+      const next = prev.map(p => {
+        const nextSpeed = pickRandomPlaybackSpeed(p.playbackRate);
+        summaryParts.push(`${p.name}:${nextSpeed}x`);
+        return { ...p, playbackRate: nextSpeed };
+      });
+      next.forEach(p => syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted));
+      return next;
+    });
+    const ev: RecentEvent = {
+      id: `e_${Date.now()}`,
+      type: 'assigned',
+      message: `Random fast-forward speeds applied (${summaryParts.slice(0, 4).join(', ')}${summaryParts.length > 4 ? '...' : ''}).`,
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    };
+    setEvents(evs => [ev, ...evs.slice(0, 49)]);
+  };
+
+  // Auto-Rotation Engine: Rotates a player to their next video in sequence
+  const handleRotatePlayerToNext = (playerId: string, forceManual = false) => {
+    const nowMs = Date.now();
+    if (!forceManual && rotatingLockRef.current[playerId] && nowMs - rotatingLockRef.current[playerId] < 1500) {
+      return;
+    }
+    rotatingLockRef.current[playerId] = nowMs;
+
+    setPlayers(prevPlayers => {
+      const p = prevPlayers.find(item => item.id === playerId);
+      if (!p) return prevPlayers;
+
+      // 1. Get current video queue
+      const q = playerQueues[playerId] || [];
+      const eligibleVideos = videos.filter(v => v.included && v.availability === 'Available');
+      const videoList = q.length > 0 ? q : eligibleVideos.map(v => v.id);
+
+      if (videoList.length === 0) {
+        return prevPlayers.map(item => item.id === playerId ? { ...item, status: 'Ended', currentSeconds: item.durationSeconds, progressPercent: 100 } : item);
+      }
+
+      // 2. Next queue index
+      let nextIndex = p.queueIndex + 1;
+      let nextRounds = p.roundsCompleted || 0;
+
+      if (nextIndex >= videoList.length) {
+        // 1 full round of all videos finished!
+        nextIndex = 0;
+        nextRounds += 1;
+
+        // Check target rounds (e.g. 50 rounds)
+        const targetRounds = settings.maxRotationRounds || 0;
+        if (targetRounds > 0 && nextRounds >= targetRounds) {
+          const finishEv: RecentEvent = {
+            id: `e_${Date.now()}_${p.id}`,
+            type: 'completed',
+            message: `Bot target reached: ${p.name} completed all ${targetRounds} rotation rounds! Playback stopped.`,
+            timestamp: new Date().toISOString(),
+            timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+          };
+          setEvents(evs => [finishEv, ...evs]);
+
+          return prevPlayers.map(item => item.id === playerId ? {
+            ...item,
+            status: 'Ended',
+            roundsCompleted: nextRounds,
+            completedCount: item.completedCount + 1,
+            currentSeconds: item.durationSeconds,
+            progressPercent: 100
+          } : item);
+        }
+      }
+
+      // 3. Select next video in rotation (A -> B -> C -> D ...)
+      const nextVidId = videoList[nextIndex];
+      const nextVid = videos.find(v => v.id === nextVidId || v.videoId === nextVidId) || eligibleVideos[nextIndex % eligibleVideos.length];
+
+      // 4. Record to history
+      const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const histItem: PlaybackHistoryRecord = {
+        id: `h_${Date.now()}_${p.id}`,
+        playerName: p.name,
+        videoTitle: p.assignedVideoTitle || 'Video',
+        channelName: p.channelName,
+        sessionStart: now,
+        sessionEnd: now,
+        accumulatedTime: `${Math.floor(p.currentSeconds / 60)}m ${p.currentSeconds % 60}s`,
+        completionStatus: 'Completed'
+      };
+      setHistory(h => [histItem, ...h.slice(0, 99)]);
+
+      const rotateEv: RecentEvent = {
+        id: `e_${Date.now()}_${p.id}`,
+        type: 'assigned',
+        message: `${p.name} finished video -> auto-rotated to "${nextVid?.title || 'Next Video'}" (Round ${nextRounds + 1}/${settings.maxRotationRounds || 'Endless'})`,
+        timestamp: new Date().toISOString(),
+        timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+      };
+      setEvents(evs => [rotateEv, ...evs.slice(0, 49)]);
+
+      return prevPlayers.map(item => item.id === playerId ? {
+        ...item,
+        assignedVideoId: nextVid?.id || null,
+        assignedVideoTitle: nextVid?.title || null,
+        channelName: nextVid?.channelName || item.channelName,
+        durationSeconds: nextVid?.durationSeconds || 1800,
+        currentSeconds: 0,
+        progressPercent: 0,
+        queueIndex: nextIndex,
+        completedCount: item.completedCount + 1,
+        roundsCompleted: nextRounds,
+        playbackRate: settings.randomizeSpeedOnRotate ? pickRandomPlaybackSpeed(item.playbackRate) : (item.playbackRate ?? 1),
+        status: 'Playing'
+      } : item);
+    });
+  };
+
+  // Rotate all players to their next video in sequence
+  const handleRotateAllPlayersToNext = () => {
+    players.forEach(p => handleRotatePlayerToNext(p.id, true));
+  };
+
+  // Reset rotation round counters
+  const handleResetRounds = () => {
+    setPlayers(prev => prev.map(p => ({ ...p, roundsCompleted: 0 })));
+    const ev: RecentEvent = {
+      id: `e_${Date.now()}`,
+      type: 'retry',
+      message: 'Reset rotation round counters for all player slots to 0.',
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    };
+    setEvents(evs => [ev, ...evs]);
+  };
+
+  // Active Playback Timer & Auto-Rotation Trigger
   useEffect(() => {
     const timer = setInterval(() => {
-      setPlayers(prev => prev.map(p => {
-        if (p.status === 'Playing') {
-          const nextSec = p.currentSeconds + 1;
-          const prog = p.durationSeconds > 0 ? Math.min(100, Math.round((nextSec / p.durationSeconds) * 100)) : 0;
+      setPlayers(prevPlayers => {
+        const playersToRotate: string[] = [];
+
+        const updated: Player[] = prevPlayers.map((p): Player => {
+          // Only read time while actively Playing; never read time if Stopped, Paused, Waiting, or Ended
+          if (p.status !== 'Playing') {
+            return p;
+          }
+
+          const targetDuration = p.durationSeconds > 0 ? p.durationSeconds : 1800;
+          if (p.currentSeconds >= targetDuration) {
+            if (settings.autoRotateOnEnd) {
+              playersToRotate.push(p.id);
+              return p;
+            }
+            return {
+              ...p,
+              status: 'Ended',
+              currentSeconds: targetDuration,
+              progressPercent: 100
+            };
+          }
+
+          const speed = p.playbackRate || 1;
+          const nextSec = Math.min(targetDuration, p.currentSeconds + speed);
+          const nextTotal = (p.totalWatchSeconds ?? Math.floor(p.currentSeconds)) + 1;
+
+          if (nextSec >= targetDuration) {
+            // Video finished! Stop reading time past duration
+            if (settings.autoRotateOnEnd) {
+              playersToRotate.push(p.id);
+              return {
+                ...p,
+                currentSeconds: targetDuration,
+                totalWatchSeconds: nextTotal,
+                progressPercent: 100
+              };
+            } else {
+              // Auto-rotate disabled: stop reading time and mark Ended
+              return {
+                ...p,
+                status: 'Ended',
+                currentSeconds: targetDuration,
+                totalWatchSeconds: nextTotal,
+                progressPercent: 100
+              };
+            }
+          }
+
+          const prog = Math.min(100, Math.round((nextSec / targetDuration) * 100));
           return {
             ...p,
             currentSeconds: nextSec,
+            totalWatchSeconds: nextTotal,
             progressPercent: prog
           };
+        });
+
+        if (playersToRotate.length > 0) {
+          setTimeout(() => {
+            playersToRotate.forEach(id => handleRotatePlayerToNext(id));
+          }, 0);
         }
-        return p;
-      }));
+
+        return updated;
+      });
     }, 1000);
+
     return () => clearInterval(timer);
-  }, []);
+  }, [settings.autoRotateOnEnd, settings.maxRotationRounds, playerQueues, videos]);
+
+  // YouTube IFrame PostMessage Listener (Instant completion detection, pause detection, and duration sync)
+  useEffect(() => {
+    const handleYouTubeMessage = (event: MessageEvent) => {
+      if (!event.origin.includes('youtube.com') && !event.origin.includes('youtube-nocookie.com')) {
+        return;
+      }
+
+      let payload: any = null;
+      if (typeof event.data === 'string') {
+        try {
+          payload = JSON.parse(event.data);
+        } catch (e) {
+          return;
+        }
+      } else if (typeof event.data === 'object' && event.data !== null) {
+        payload = event.data;
+      }
+
+      if (!payload) return;
+
+      // Identify which player slot sent this message
+      const iframes = document.querySelectorAll('iframe');
+      let targetPlayerId: string | null = null;
+      iframes.forEach(iframe => {
+        if (iframe.contentWindow === event.source) {
+          const pId = iframe.getAttribute('data-player-id') || iframe.id.replace(/^yt-iframe-/, '');
+          if (pId) targetPlayerId = pId;
+        }
+      });
+
+      if (!targetPlayerId) return;
+
+      // 0. Sync initial volume (without muting) and playbackRate when YouTube iframe becomes ready
+      if (payload.event === 'onReady') {
+        const matchedPlayer = playersRef.current.find(p => p.id === targetPlayerId);
+        if (matchedPlayer) {
+          syncAudioAndSpeedToWindow(
+            event.source as Window,
+            matchedPlayer,
+            settingsRef.current.masterVolume,
+            settingsRef.current.masterMuted
+          );
+        }
+      }
+
+      // 1. Sync real duration & currentTime from YouTube IFrame API
+      if (payload.event === 'infoDelivery' && payload.info) {
+        const realDuration = payload.info.duration ? Math.round(payload.info.duration) : 0;
+        const realCurrent = typeof payload.info.currentTime === 'number' ? Math.round(payload.info.currentTime) : null;
+
+        if (realDuration > 0 || realCurrent !== null) {
+          setPlayers(prev => prev.map(p => {
+            if (p.id !== targetPlayerId) return p;
+            const nextDur = realDuration > 0 ? realDuration : p.durationSeconds;
+            const nextCur = realCurrent !== null && Math.abs(realCurrent - p.currentSeconds) > 2
+              ? Math.min(nextDur, realCurrent)
+              : p.currentSeconds;
+            const prog = nextDur > 0 ? Math.min(100, Math.round((nextCur / nextDur) * 100)) : p.progressPercent;
+            return { ...p, durationSeconds: nextDur, currentSeconds: nextCur, progressPercent: prog };
+          }));
+        }
+      }
+
+      const playerState =
+        payload.event === 'infoDelivery' ? payload.info?.playerState :
+        payload.event === 'onStateChange' ? payload.info : undefined;
+
+      // When playback starts playing (1), ensure volume & fast-forward speed remain synced
+      if (playerState === 1) {
+        const matchedPlayer = playersRef.current.find(p => p.id === targetPlayerId);
+        if (matchedPlayer) {
+          syncAudioAndSpeedToWindow(
+            event.source as Window,
+            matchedPlayer,
+            settingsRef.current.masterVolume,
+            settingsRef.current.masterMuted
+          );
+        }
+      }
+
+      // 2. If user clicked Pause inside the YouTube player, stop reading time
+      if (playerState === 2) {
+        setPlayers(prev => prev.map(p => {
+          if (p.id === targetPlayerId && p.status === 'Playing' && p.currentSeconds > 1) {
+            return { ...p, status: 'Paused' };
+          }
+          return p;
+        }));
+      }
+
+      // 3. Detect video ended (playerState === 0)
+      if (playerState === 0) {
+        if (settings.autoRotateOnEnd) {
+          handleRotatePlayerToNext(targetPlayerId);
+        } else {
+          setPlayers(prev => prev.map(p => {
+            if (p.id === targetPlayerId && p.status === 'Playing') {
+              return { ...p, status: 'Ended', currentSeconds: p.durationSeconds, progressPercent: 100 };
+            }
+            return p;
+          }));
+        }
+      }
+    };
+
+    window.addEventListener('message', handleYouTubeMessage);
+    return () => window.removeEventListener('message', handleYouTubeMessage);
+  }, [playerQueues, videos, settings.maxRotationRounds, settings.autoRotateOnEnd]);
 
   // Helper for generating player slot names A-Z, AA-ZZ
   const getPlayerName = (index: number): string => {
@@ -265,6 +678,11 @@ export default function App() {
         completedCount: existingPlayer ? existingPlayer.completedCount : 0,
         failedCount: existingPlayer ? existingPlayer.failedCount : 0,
         skippedCount: existingPlayer ? existingPlayer.skippedCount : 0,
+        roundsCompleted: existingPlayer?.roundsCompleted || 0,
+        totalWatchSeconds: existingPlayer?.totalWatchSeconds || 0,
+        volume: existingPlayer?.volume ?? settings.masterVolume,
+        isMuted: existingPlayer?.isMuted ?? settings.masterMuted,
+        playbackRate: existingPlayer?.playbackRate ?? 1,
         assignedProxy: proxy || existingPlayer?.assignedProxy || null
       });
     }
@@ -322,7 +740,7 @@ export default function App() {
 
   const handleResetRotation = () => {
     generateAndAssignQueues();
-    setPlayers(prev => prev.map(p => ({ ...p, completedCount: 0, failedCount: 0, skippedCount: 0, queueIndex: 0 })));
+    setPlayers(prev => prev.map(p => ({ ...p, completedCount: 0, failedCount: 0, skippedCount: 0, queueIndex: 0, roundsCompleted: 0, currentSeconds: 0, progressPercent: 0 })));
   };
 
   const handleUpdateSettings = (newSettings: Partial<AppSettings>) => {
@@ -353,6 +771,11 @@ export default function App() {
               completedCount: 0,
               failedCount: 0,
               skippedCount: 0,
+              roundsCompleted: 0,
+              totalWatchSeconds: 0,
+              volume: updated.masterVolume,
+              isMuted: updated.masterMuted,
+              playbackRate: 1,
               assignedProxy: prx
             });
           }
@@ -573,10 +996,12 @@ export default function App() {
           setMobileOpen={setMobileOpen}
         />
 
-        <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-5 lg:p-7 max-w-[1440px] w-full mx-auto">
           {activeTab === 'overview' && (
             <OverviewDashboard 
               players={players}
+              videos={videos}
+              proxies={proxies}
               events={events}
               settings={settings}
               onUpdateSettings={handleUpdateSettings}
@@ -585,6 +1010,17 @@ export default function App() {
               onPauseAll={handlePauseAll}
               onTogglePlayerStatus={handleTogglePlayerStatus}
               onNavigateTab={setActiveTab}
+              onRotateAll={handleRotateAllPlayersToNext}
+              onRotatePlayer={(id) => handleRotatePlayerToNext(id, true)}
+              onResetRounds={handleResetRounds}
+              onMasterVolumeChange={handleMasterVolumeChange}
+              onMasterMuteToggle={handleMasterMuteToggle}
+              onPlayerVolumeChange={handlePlayerVolumeChange}
+              onPlayerMuteToggle={handlePlayerMuteToggle}
+              onSetPlayerSpeed={handleSetPlayerSpeed}
+              onRandomizePlayerSpeed={handleRandomizePlayerSpeed}
+              onSetAllSpeed={handleSetAllSpeed}
+              onRandomizeAllSpeeds={handleRandomizeAllSpeeds}
             />
           )}
 
@@ -611,6 +1047,20 @@ export default function App() {
               onUpdatePlayers={setPlayers}
               onTogglePlayerStatus={handleTogglePlayerStatus}
               onNavigateTab={setActiveTab}
+              onPlayAll={handlePlayAll}
+              onPauseAll={handlePauseAll}
+              onRotatePlayer={(id) => handleRotatePlayerToNext(id, true)}
+              onRotateAll={handleRotateAllPlayersToNext}
+              onResetRounds={handleResetRounds}
+              onUpdateSettings={handleUpdateSettings}
+              onMasterVolumeChange={handleMasterVolumeChange}
+              onMasterMuteToggle={handleMasterMuteToggle}
+              onPlayerVolumeChange={handlePlayerVolumeChange}
+              onPlayerMuteToggle={handlePlayerMuteToggle}
+              onSetPlayerSpeed={handleSetPlayerSpeed}
+              onRandomizePlayerSpeed={handleRandomizePlayerSpeed}
+              onSetAllSpeed={handleSetAllSpeed}
+              onRandomizeAllSpeeds={handleRandomizeAllSpeeds}
             />
           )}
 

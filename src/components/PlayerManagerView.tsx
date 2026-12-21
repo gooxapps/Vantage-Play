@@ -21,10 +21,15 @@ import {
   Zap,
   Grid,
   Eye,
-  EyeOff
+  EyeOff,
+  FastForward,
+  RotateCw,
+  Bot,
+  Shuffle
 } from 'lucide-react';
 import { Player, VideoItem, AppSettings, PlaybackMode, ProxyItem } from '../types';
 import { BuiltInPlayerModal } from './BuiltInPlayerModal';
+import { syncAudioAndSpeedToWindow } from '../utils/youtubeControl';
 
 interface PlayerManagerViewProps {
   players: Player[];
@@ -34,6 +39,20 @@ interface PlayerManagerViewProps {
   onUpdatePlayers: (players: Player[]) => void;
   onTogglePlayerStatus: (id: string) => void;
   onNavigateTab: (tab: string) => void;
+  onPlayAll?: () => void;
+  onPauseAll?: () => void;
+  onRotatePlayer?: (playerId: string) => void;
+  onRotateAll?: () => void;
+  onResetRounds?: () => void;
+  onUpdateSettings?: (newSettings: Partial<AppSettings>) => void;
+  onMasterVolumeChange?: (volume: number) => void;
+  onMasterMuteToggle?: () => void;
+  onPlayerVolumeChange?: (playerId: string, volume: number) => void;
+  onPlayerMuteToggle?: (playerId: string) => void;
+  onSetPlayerSpeed?: (playerId: string, rate: number) => void;
+  onRandomizePlayerSpeed?: (playerId: string) => void;
+  onSetAllSpeed?: (rate: number) => void;
+  onRandomizeAllSpeeds?: () => void;
 }
 
 export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
@@ -43,7 +62,21 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
   proxies,
   onUpdatePlayers,
   onTogglePlayerStatus,
-  onNavigateTab
+  onNavigateTab,
+  onPlayAll,
+  onPauseAll,
+  onRotatePlayer,
+  onRotateAll,
+  onResetRounds,
+  onUpdateSettings,
+  onMasterVolumeChange,
+  onMasterMuteToggle,
+  onPlayerVolumeChange,
+  onPlayerMuteToggle,
+  onSetPlayerSpeed,
+  onRandomizePlayerSpeed,
+  onSetAllSpeed,
+  onRandomizeAllSpeeds
 }) => {
   const [extensionStatus, setExtensionStatus] = useState<boolean>(settings.extensionConnected);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
@@ -52,7 +85,29 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
   const [activeBuiltInPlayer, setActiveBuiltInPlayer] = useState<Player | null>(null);
   const [showExtensionGuide, setShowExtensionGuide] = useState(false);
   const [showMultiGrid, setShowMultiGrid] = useState<boolean>(false);
-  const [gridMuted, setGridMuted] = useState<boolean>(true);
+  const [showInlineScreens, setShowInlineScreens] = useState<boolean>(true);
+  const [recentAction, setRecentAction] = useState<'rotate' | 'reset' | 'random_ff' | 'fill' | null>(null);
+  const [recentPlayerAction, setRecentPlayerAction] = useState<Record<string, 'next' | null>>({});
+
+  const flashAction = (action: 'rotate' | 'reset' | 'random_ff' | 'fill') => {
+    setRecentAction(action);
+    setTimeout(() => {
+      setRecentAction(prev => (prev === action ? null : prev));
+    }, 2500);
+  };
+
+  const flashPlayerNext = (playerId: string) => {
+    setRecentPlayerAction(prev => ({ ...prev, [playerId]: 'next' }));
+    setTimeout(() => {
+      setRecentPlayerAction(prev => ({ ...prev, [playerId]: null }));
+    }, 2000);
+  };
+
+  const somePlaying = players.some(p => p.status === 'Playing');
+  const anyStoppedOrPaused = !somePlaying && players.some(p => p.status === 'Stopped' || p.status === 'Paused');
+  const uniqueSpeeds = new Set(players.map(p => p.playbackRate ?? 1));
+  const activeUniformSpeed = uniqueSpeeds.size === 1 && players.length > 0 ? (players[0].playbackRate ?? 1) : null;
+  const isMixedRandomSpeed = uniqueSpeeds.size > 1;
 
   const triggerAction = (actionName: string) => {
     setActionMessage(`${actionName} executed successfully.`);
@@ -93,6 +148,11 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
       completedCount: 0,
       failedCount: 0,
       skippedCount: 0,
+      roundsCompleted: 0,
+      totalWatchSeconds: 0,
+      volume: settings.masterVolume,
+      isMuted: settings.masterMuted,
+      playbackRate: 1,
       assignedProxy
     };
     onUpdatePlayers([...players, newPlayer]);
@@ -129,6 +189,11 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
         completedCount: 0,
         failedCount: 0,
         skippedCount: 0,
+        roundsCompleted: 0,
+        totalWatchSeconds: 0,
+        volume: settings.masterVolume,
+        isMuted: settings.masterMuted,
+        playbackRate: 1,
         assignedProxy: proxy
       });
     }
@@ -293,11 +358,11 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
 
             <div className="flex items-center space-x-2">
               <button
-                onClick={() => setGridMuted(!gridMuted)}
+                onClick={onMasterMuteToggle}
                 className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center space-x-1.5 border border-slate-700"
               >
-                {gridMuted ? <VolumeX className="w-3.5 h-3.5 text-amber-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
-                <span>{gridMuted ? 'Muted (Click to Unmute)' : 'Unmuted'}</span>
+                {settings.masterMuted ? <VolumeX className="w-3.5 h-3.5 text-rose-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+                <span>{settings.masterMuted ? 'Unmute All' : `Master Volume: ${settings.masterVolume}%`}</span>
               </button>
               <button
                 onClick={() => setShowMultiGrid(false)}
@@ -329,24 +394,61 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                   {/* YouTube IFrame Embed */}
                   <div className="relative w-full aspect-video bg-black">
                     <iframe
-                      src={`https://www.youtube-nocookie.com/embed/${cleanVid}?autoplay=1&enablejsapi=1&mute=${gridMuted ? 1 : 0}&rel=0`}
+                      id={`yt-iframe-grid-${p.id}`}
+                      data-player-id={p.id}
+                      key={`${p.id}-${cleanVid}-${p.status}`}
+                      src={`https://www.youtube-nocookie.com/embed/${cleanVid}?autoplay=${p.status === 'Playing' ? 1 : 0}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&mute=${(p.isMuted ?? settings.masterMuted) ? 1 : 0}&rel=0`}
                       title={p.assignedVideoTitle || p.name}
                       className="w-full h-full border-0"
                       allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                       allowFullScreen
+                      onLoad={(e) => {
+                        try {
+                          e.currentTarget.contentWindow?.postMessage(
+                            JSON.stringify({ event: 'listening', id: p.id }),
+                            '*'
+                          );
+                          syncAudioAndSpeedToWindow(
+                            e.currentTarget.contentWindow,
+                            p,
+                            settings.masterVolume,
+                            settings.masterMuted
+                          );
+                        } catch (err) {}
+                      }}
                     />
                   </div>
 
                   {/* Player footer */}
-                  <div className="px-3 py-2 bg-slate-950/80 flex items-center justify-between text-[11px]">
-                    <span className="text-slate-400">{p.channelName || 'YouTube Channel'}</span>
-                    <button
-                      onClick={() => setActiveBuiltInPlayer(p)}
-                      className="text-cyan-400 hover:text-cyan-300 font-semibold flex items-center space-x-1"
-                    >
-                      <Maximize2 className="w-3 h-3" />
-                      <span>Enlarge</span>
-                    </button>
+                  <div className="px-3 py-2 bg-slate-950/80 flex items-center justify-between text-[11px] gap-2">
+                    <div className="flex items-center space-x-2 truncate">
+                      <span className="text-cyan-400 font-bold bg-cyan-950/80 px-1.5 py-0.5 rounded border border-cyan-800/60 text-[10px]">
+                        Round {(p.roundsCompleted || 0) + 1}/{settings.maxRotationRounds || '∞'}
+                      </span>
+                      <span className="text-purple-300 font-mono font-bold text-[10px]">{p.playbackRate ?? 1}x</span>
+                      <span className="text-slate-400 font-mono text-[10px]">
+                        {(p.isMuted ?? settings.masterMuted) ? 'Muted' : `${p.volume ?? settings.masterVolume}%`}
+                      </span>
+                    </div>
+                    <div className="flex items-center space-x-2 shrink-0">
+                      {onRotatePlayer && (
+                        <button
+                          onClick={() => onRotatePlayer(p.id)}
+                          className="text-purple-300 hover:text-purple-200 font-bold flex items-center space-x-1"
+                          title="Advance to next video"
+                        >
+                          <FastForward className="w-3 h-3" />
+                          <span>Next</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setActiveBuiltInPlayer(p)}
+                        className="text-cyan-400 hover:text-cyan-300 font-semibold flex items-center space-x-1"
+                      >
+                        <Maximize2 className="w-3 h-3" />
+                        <span>Enlarge</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -355,42 +457,319 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
         </div>
       )}
 
+      {/* Dedicated Master Audio & Fast-Forward Speed Panel */}
+      <div className="bg-gradient-to-r from-[#0b172a] via-[#0f2347] to-[#0b172a] text-white border border-blue-900/40 rounded-2xl p-5 shadow-md space-y-4">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+          {/* Master Interface Volume Control */}
+          <div className="flex-1 bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={onMasterMuteToggle}
+                  className={`p-1.5 rounded-lg border transition-colors ${
+                    settings.masterMuted
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                      : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40 hover:bg-cyan-500/30'
+                  }`}
+                  title={settings.masterMuted ? 'Unmute All YouTube Players' : 'Mute All Players'}
+                >
+                  {settings.masterMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+                <div>
+                  <h4 className="text-xs font-bold text-white">Master Interface Volume (All Players Together)</h4>
+                  <p className="text-[11px] text-cyan-300/80">
+                    Controls all YouTube players simultaneously from 1%–100% without muting playback or changing PC audio.
+                  </p>
+                </div>
+              </div>
+
+              <span className={`font-mono text-xs font-extrabold px-2.5 py-1 rounded-lg border ${
+                settings.masterMuted
+                  ? 'bg-rose-950 text-rose-300 border-rose-700/60'
+                  : 'bg-cyan-500 text-slate-950 border-cyan-400'
+              }`}>
+                {settings.masterMuted ? 'Muted' : `${settings.masterVolume}% Active`}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={settings.masterVolume}
+                onChange={(e) => onMasterVolumeChange?.(Number(e.target.value))}
+                aria-label="Master Player Volume Slider"
+                className="flex-1 min-w-[160px] accent-cyan-400 cursor-pointer h-2 bg-slate-800 rounded-lg"
+              />
+              <div className="flex flex-wrap items-center gap-1">
+                {[1, 2, 3, 5, 15, 50, 100].map(preset => (
+                  <button
+                    key={preset}
+                    onClick={() => onMasterVolumeChange?.(preset)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                      !settings.masterMuted && settings.masterVolume === preset
+                        ? 'bg-cyan-400 text-slate-950 border-cyan-300'
+                        : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                    }`}
+                    title={`Slide all YouTube volumes to ${preset}% without muting`}
+                  >
+                    {preset}%
+                  </button>
+                ))}
+                <button
+                  onClick={onMasterMuteToggle}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ml-1 ${
+                    settings.masterMuted
+                      ? 'bg-rose-600 text-white border-rose-500'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  {settings.masterMuted ? 'Unmute All' : 'Mute All'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Global Fast-Forward & Random Speed Control */}
+          <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 space-y-2.5 xl:min-w-[340px]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <FastForward className="w-4 h-4 text-purple-400" />
+                <h4 className="text-xs font-bold text-white">Fast-Forward & Random Speed</h4>
+              </div>
+              {onUpdateSettings && (
+                <label className="flex items-center space-x-1.5 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.randomizeSpeedOnRotate)}
+                    onChange={(e) => onUpdateSettings({ randomizeSpeedOnRotate: e.target.checked })}
+                    className="rounded accent-purple-500"
+                  />
+                  <span>Random on Next Video</span>
+                </label>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[0.5, 1, 1.25, 1.5, 2].map(rate => {
+                const isRateActive = activeUniformSpeed === rate;
+                return (
+                  <button
+                    key={rate}
+                    onClick={() => onSetAllSpeed?.(rate)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-all flex items-center space-x-1.5 ${
+                      isRateActive
+                        ? 'bg-purple-600 text-white border-purple-400 ring-2 ring-purple-400/50 shadow-sm'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                    }`}
+                    title={`Play all slots at ${rate}x speed`}
+                  >
+                    {isRateActive && (
+                      <span className="relative flex h-2 w-2">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-300 opacity-90" />
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+                      </span>
+                    )}
+                    <span>{rate}x</span>
+                  </button>
+                );
+              })}
+              {onRandomizeAllSpeeds && (
+                <button
+                  onClick={() => {
+                    onRandomizeAllSpeeds();
+                    flashAction('random_ff');
+                  }}
+                  className={`flex-1 px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center justify-center space-x-1.5 border transition-all ${
+                    isMixedRandomSpeed || recentAction === 'random_ff'
+                      ? 'bg-purple-600 text-white border-purple-400 ring-2 ring-purple-400/50 shadow-sm'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                  }`}
+                  title="Randomly assign 1x - 2x fast-forward speed to every video slot"
+                >
+                  {isMixedRandomSpeed || recentAction === 'random_ff' ? (
+                    <span className="relative flex h-2 w-2">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-300 opacity-90" />
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+                    </span>
+                  ) : (
+                    <Shuffle className="w-3.5 h-3.5 text-purple-300" />
+                  )}
+                  <span>{isMixedRandomSpeed || recentAction === 'random_ff' ? 'Random FF Active' : 'Random Fast Forward'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Control Actions & Slot Adder */}
       <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center space-x-3">
-          <span className="text-xs font-bold text-slate-700">Active Slots: {players.length}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold text-slate-700 mr-1">Active Slots: {players.length}</span>
+
+          {/* State-aware Start All <-> Stop All toggle */}
+          {onPlayAll && onPauseAll && (
+            <>
+              <button
+                onClick={somePlaying ? onPauseAll : onPlayAll}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-all border ${
+                  somePlaying
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-500 ring-2 ring-emerald-400/50 shadow-sm'
+                    : 'bg-white hover:bg-emerald-50 text-emerald-700 border-emerald-300'
+                }`}
+                title={somePlaying ? 'Playback is active — click to Stop All players' : 'Click to Start / Play All players'}
+              >
+                {somePlaying ? (
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-200 opacity-90" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-300" />
+                  </span>
+                ) : (
+                  <Play className="w-3.5 h-3.5 fill-emerald-600 text-emerald-600" />
+                )}
+                <span>{somePlaying ? 'Playing • Stop All' : 'Start / Play All'}</span>
+              </button>
+
+              {anyStoppedOrPaused && (
+                <button
+                  onClick={onPlayAll}
+                  className="bg-amber-500 hover:bg-amber-600 text-white border border-amber-400 px-3 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 ring-2 ring-amber-300/60"
+                  title="Players are paused — click to resume Start All"
+                >
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-200 opacity-90" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-300" />
+                  </span>
+                  <span>Paused • Start All</span>
+                </button>
+              )}
+            </>
+          )}
+
           <button
             onClick={handleAddPlayer}
-            className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
+            className="bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-colors"
           >
             <Plus className="w-4 h-4" />
-            <span>Add Player Slot (Next Video)</span>
+            <span>Add Player Slot</span>
           </button>
+
           {eligibleVideoCount > 0 && (
             <button
-              onClick={handleAutoAssignAllVideos}
-              className="bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1 transition-colors"
+              onClick={() => {
+                handleAutoAssignAllVideos();
+                flashAction('fill');
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-all border ${
+                recentAction === 'fill'
+                  ? 'bg-emerald-600 text-white border-emerald-500 ring-2 ring-emerald-400/50'
+                  : 'bg-white text-emerald-700 hover:bg-emerald-50 border-emerald-200'
+              }`}
             >
-              <Zap className="w-3 h-3" />
-              <span>Fill All Videos ({eligibleVideoCount})</span>
+              {recentAction === 'fill' ? (
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-200 opacity-90" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-300" />
+                </span>
+              ) : (
+                <Zap className="w-3 h-3 text-emerald-600" />
+              )}
+              <span>{recentAction === 'fill' ? 'Filled All Slots!' : `Fill All Videos (${eligibleVideoCount})`}</span>
             </button>
           )}
+
+          <button
+            onClick={() => setShowInlineScreens(!showInlineScreens)}
+            className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 border transition-all ${
+              showInlineScreens 
+                ? 'bg-blue-600 text-white border-blue-500 shadow-xs' 
+                : 'bg-white text-slate-600 hover:bg-slate-100 border-slate-200'
+            }`}
+            title="Toggle visible video players directly inside each player card"
+          >
+            {showInlineScreens && (
+              <span className="relative flex h-2 w-2">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-200 opacity-90" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-300" />
+              </span>
+            )}
+            {showInlineScreens ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span>{showInlineScreens ? 'Screens Active' : 'Screens Hidden'}</span>
+          </button>
+
+          <span className="bg-slate-100 text-slate-700 border border-slate-200 px-3 py-2 rounded-xl text-xs font-semibold flex items-center space-x-1.5">
+            <Bot className="w-3.5 h-3.5 text-cyan-600" />
+            <span>
+              Bot: {settings.autoRotateOnEnd ? 'Active' : 'Paused'} ({settings.maxRotationRounds ? `${settings.maxRotationRounds} Rounds` : 'Endless'})
+            </span>
+          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onRotateAll && (
+            <button
+              onClick={() => {
+                onRotateAll();
+                flashAction('rotate');
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-all border ${
+                recentAction === 'rotate'
+                  ? 'bg-emerald-600 text-white border-emerald-500 ring-2 ring-emerald-400/50 shadow-sm'
+                  : 'bg-white hover:bg-purple-50 text-slate-700 hover:text-purple-700 border-slate-200'
+              }`}
+              title="Rotate all players to the next video in sequence"
+            >
+              {recentAction === 'rotate' ? (
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-200 opacity-90" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-300" />
+                </span>
+              ) : (
+                <FastForward className="w-3.5 h-3.5 text-purple-600" />
+              )}
+              <span>{recentAction === 'rotate' ? 'Rotated All!' : 'Rotate All Next'}</span>
+            </button>
+          )}
+          {onResetRounds && (
+            <button
+              onClick={() => {
+                onResetRounds();
+                flashAction('reset');
+              }}
+              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center space-x-1.5 border transition-all ${
+                recentAction === 'reset'
+                  ? 'bg-emerald-600 text-white border-emerald-500 ring-2 ring-emerald-400/50'
+                  : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+              }`}
+              title="Reset rotation round counters to 0"
+            >
+              {recentAction === 'reset' ? (
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-200 opacity-90" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-300" />
+                </span>
+              ) : (
+                <RotateCw className="w-3 h-3 text-slate-500" />
+              )}
+              <span>{recentAction === 'reset' ? 'Rounds Reset!' : 'Reset Rounds'}</span>
+            </button>
+          )}
           <button
             onClick={handleOpenTabsInChrome}
-            className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-xs"
+            className="bg-white hover:bg-slate-100 text-slate-800 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 border border-slate-200"
           >
-            <ExternalLink className="w-3.5 h-3.5" />
-            <span>Open All in Chrome Tabs</span>
+            <ExternalLink className="w-3.5 h-3.5 text-slate-600" />
+            <span>Open Chrome Tabs</span>
           </button>
           <button
             onClick={handleOpenWindowsInChrome}
-            className="bg-slate-100 hover:bg-slate-200 text-slate-800 px-4 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 border border-slate-200"
+            className="bg-white hover:bg-slate-100 text-slate-800 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center space-x-1.5 border border-slate-200"
           >
             <MonitorPlay className="w-3.5 h-3.5 text-slate-600" />
-            <span>Open Separate Windows</span>
+            <span>Separate Windows</span>
           </button>
         </div>
       </div>
@@ -431,9 +810,13 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                   </div>
                 )}
 
-                <div className="flex items-center space-x-2">
+                <div className="flex items-center space-x-1.5">
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                    Round {(player.roundsCompleted || 0) + 1}/{settings.maxRotationRounds || '∞'}
+                  </span>
                   <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
                     player.status === 'Playing' ? 'bg-emerald-100 text-emerald-800' :
+                    player.status === 'Ended' ? 'bg-slate-100 text-slate-700' :
                     player.status === 'Stopped' ? 'bg-rose-100 text-rose-800' : 'bg-blue-100 text-blue-800'
                   }`}>
                     {player.status}
@@ -448,8 +831,106 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                 </div>
               </div>
 
+              {/* LIVE VISIBLE VIDEO SCREEN DIRECTLY IN CARD (NO HIDING!) */}
+              {showInlineScreens && player.playbackMode === 'Built-in Dashboard Player' && (
+                <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden mb-3.5 shadow-sm border border-slate-900/10">
+                  <iframe
+                    id={`yt-iframe-${player.id}`}
+                    data-player-id={player.id}
+                    key={`${player.id}-${player.assignedVideoId}-${player.status}`}
+                    src={`https://www.youtube-nocookie.com/embed/${getCleanYoutubeId(player.assignedVideoId)}?autoplay=${player.status === 'Playing' ? 1 : 0}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&mute=${(player.isMuted ?? settings.masterMuted) ? 1 : 0}&rel=0`}
+                    title={player.assignedVideoTitle || player.name}
+                    className="w-full h-full border-0"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                    onLoad={(e) => {
+                      try {
+                        e.currentTarget.contentWindow?.postMessage(
+                          JSON.stringify({ event: 'listening', id: player.id }),
+                          '*'
+                        );
+                        syncAudioAndSpeedToWindow(
+                          e.currentTarget.contentWindow,
+                          player,
+                          settings.masterVolume,
+                          settings.masterMuted
+                        );
+                      } catch (err) {}
+                    }}
+                  />
+                </div>
+              )}
+
               {/* Player Configuration Controls */}
               <div className="space-y-3 text-xs mb-4">
+                {/* Individual Audio Slider & Playback Speed Controls */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2">
+                  <div className="flex items-center space-x-2">
+                    <button
+                      onClick={() => onPlayerMuteToggle?.(player.id)}
+                      className={`p-1 rounded-lg border transition-colors ${
+                        (player.isMuted ?? settings.masterMuted)
+                          ? 'bg-rose-100 text-rose-700 border-rose-200'
+                          : 'bg-white text-blue-600 border-slate-200 hover:bg-blue-50'
+                      }`}
+                      title={(player.isMuted ?? settings.masterMuted) ? 'Unmute this player' : 'Mute this player'}
+                    >
+                      {(player.isMuted ?? settings.masterMuted) ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                    </button>
+                    <span className="text-[11px] font-semibold text-slate-600">Vol:</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={player.volume ?? settings.masterVolume}
+                      onChange={(e) => onPlayerVolumeChange?.(player.id, Number(e.target.value))}
+                      aria-label={`${player.name} Volume Slider`}
+                      className="flex-1 accent-blue-600 cursor-pointer h-1.5 bg-slate-200 rounded-lg"
+                    />
+                    <span className={`font-mono text-[11px] font-bold px-1.5 py-0.5 rounded min-w-[40px] text-center ${
+                      (player.isMuted ?? settings.masterMuted)
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-blue-100 text-blue-800'
+                    }`}>
+                      {(player.isMuted ?? settings.masterMuted) ? 'Mute' : `${player.volume ?? settings.masterVolume}%`}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-200/70">
+                    <span className="text-[11px] font-semibold text-slate-600 flex items-center space-x-1">
+                      <FastForward className="w-3 h-3 text-purple-600" />
+                      <span>Speed:</span>
+                    </span>
+                    <div className="flex items-center space-x-1">
+                      {[1, 1.25, 1.5, 2].map(rate => (
+                        <button
+                          key={rate}
+                          onClick={() => onSetPlayerSpeed?.(player.id, rate)}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors ${
+                            (player.playbackRate ?? 1) === rate
+                              ? 'bg-purple-600 text-white border-purple-600'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                          title={`Play ${player.name} at ${rate}x speed`}
+                        >
+                          {rate}x
+                        </button>
+                      ))}
+                      {onRandomizePlayerSpeed && (
+                        <button
+                          onClick={() => onRandomizePlayerSpeed(player.id)}
+                          className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 flex items-center space-x-0.5"
+                          title="Randomly fast-forward this video (1x - 2x)"
+                        >
+                          <Shuffle className="w-2.5 h-2.5" />
+                          <span>Rnd</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
                 {/* Assigned Proxy Badge with Location */}
                 <div 
                   onClick={() => onNavigateTab('proxies')}
@@ -502,28 +983,74 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                   </select>
                 </div>
 
-                <div>
-                  <span className="text-slate-400">Channel:</span>
-                  <p className="font-medium text-slate-700">{player.channelName}</p>
+                <div className="flex items-center justify-between text-[11px] pt-1">
+                  <div>
+                    <span className="text-slate-400">Channel: </span>
+                    <span className="font-medium text-slate-700">{player.channelName}</span>
+                  </div>
+                  <span className="font-mono font-semibold text-slate-600">
+                    {Math.floor(Math.floor(player.currentSeconds) / 60).toString().padStart(2, '0')}:
+                    {(Math.floor(player.currentSeconds) % 60).toString().padStart(2, '0')} / {Math.floor((player.durationSeconds || 1800) / 60).toString().padStart(2, '0')}:
+                    {((player.durationSeconds || 1800) % 60).toString().padStart(2, '0')}
+                  </span>
                 </div>
               </div>
             </div>
 
-            <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
-              <button
-                onClick={() => onTogglePlayerStatus(player.id)}
-                className="bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center space-x-1"
-              >
-                {player.status === 'Playing' ? <Square className="w-3 h-3 fill-slate-700" /> : <Play className="w-3 h-3 fill-slate-700" />}
-                <span>{player.status === 'Playing' ? 'Pause' : 'Start'}</span>
-              </button>
+            <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+              <div className="flex items-center space-x-1.5">
+                <button
+                  onClick={() => onTogglePlayerStatus(player.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1.5 transition-all border ${
+                    player.status === 'Playing'
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-500 shadow-xs'
+                      : 'bg-white hover:bg-emerald-50 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  {player.status === 'Playing' ? (
+                    <>
+                      <span className="relative flex h-2 w-2">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-200 opacity-90" />
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-300" />
+                      </span>
+                      <span>Playing • Stop</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3 h-3 fill-emerald-600 text-emerald-600" />
+                      <span>Start</span>
+                    </>
+                  )}
+                </button>
+                {onRotatePlayer && (
+                  <button
+                    onClick={() => {
+                      onRotatePlayer(player.id);
+                      flashPlayerNext(player.id);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center space-x-1 transition-all border ${
+                      recentPlayerAction[player.id] === 'next'
+                        ? 'bg-emerald-600 text-white border-emerald-500'
+                        : 'bg-white hover:bg-purple-50 text-purple-700 border-purple-200'
+                    }`}
+                    title="Advance this player to the next video"
+                  >
+                    {recentPlayerAction[player.id] === 'next' ? (
+                      <span className="w-2 h-2 rounded-full bg-emerald-300 animate-ping" />
+                    ) : (
+                      <FastForward className="w-3 h-3" />
+                    )}
+                    <span>{recentPlayerAction[player.id] === 'next' ? 'Rotated' : 'Next'}</span>
+                  </button>
+                )}
+              </div>
 
               {player.playbackMode === 'Built-in Dashboard Player' ? (
                 <button
                   onClick={() => setActiveBuiltInPlayer(player)}
-                  className="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded-xl text-xs font-bold shadow-xs"
+                  className="bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 px-3 py-1.5 rounded-xl text-xs font-bold"
                 >
-                  Open Built-in Player
+                  Open Enlarged
                 </button>
               ) : (
                 <button

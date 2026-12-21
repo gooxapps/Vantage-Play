@@ -16,7 +16,11 @@ export const initialPlayers: Player[] = [
     queueIndex: 0,
     completedCount: 0,
     failedCount: 0,
-    skippedCount: 0
+    skippedCount: 0,
+    roundsCompleted: 0,
+    volume: 25,
+    isMuted: false,
+    playbackRate: 1
   }
 ];
 
@@ -34,7 +38,13 @@ export const initialSettings: AppSettings = {
   preferredQuality: '144p (Lowest)',
   headlessMode: false,
   autoRefreshIntervalMinutes: 5,
-  extensionConnected: false
+  extensionConnected: false,
+  autoRotateOnEnd: true,
+  maxRotationRounds: 50, // default 50 rounds as requested
+  stopReadingTimeWhenEnded: true,
+  masterVolume: 25,
+  masterMuted: false,
+  randomizeSpeedOnRotate: false
 };
 
 export const chartBars = [

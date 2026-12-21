@@ -41,6 +41,11 @@ export interface Player {
   completedCount: number;
   failedCount: number;
   skippedCount: number;
+  roundsCompleted?: number;
+  totalWatchSeconds?: number;
+  volume?: number; // 0 to 100
+  isMuted?: boolean;
+  playbackRate?: number; // 0.5, 1, 1.25, 1.5, 2
   assignedProxy?: ProxyItem | null;
 }
 
@@ -107,4 +112,10 @@ export interface AppSettings {
   headlessMode: boolean;
   autoRefreshIntervalMinutes: number;
   extensionConnected: boolean;
+  autoRotateOnEnd: boolean;
+  maxRotationRounds: number; // e.g. 50 rounds, 0 for infinite/endless
+  stopReadingTimeWhenEnded: boolean;
+  masterVolume: number; // 0 to 100
+  masterMuted: boolean;
+  randomizeSpeedOnRotate?: boolean;
 }
