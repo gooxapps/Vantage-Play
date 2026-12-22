@@ -43,6 +43,11 @@ export interface Player {
   skippedCount: number;
   roundsCompleted?: number;
   totalWatchSeconds?: number;
+  totalContentSeconds?: number;
+  currentSessionWatchSeconds?: number;
+  sessionStartTime?: string;
+  ytPlayerState?: number;
+  ytSyncVerified?: boolean;
   volume?: number; // 0 to 100
   isMuted?: boolean;
   playbackRate?: number; // 0.5, 1, 1.25, 1.5, 2
@@ -128,11 +133,13 @@ export interface WatchTimeMetrics {
 export interface PlaybackHistoryRecord {
   id: string;
   playerName: string;
+  videoId?: string;
   videoTitle: string;
   channelName: string;
   sessionStart: string;
   sessionEnd: string;
   accumulatedTime: string;
+  watchSeconds?: number;
   completionStatus: 'Completed' | 'Interrupted' | 'Skipped' | 'Error';
   interruptionReason?: string;
 }

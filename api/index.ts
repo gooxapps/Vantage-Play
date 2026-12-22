@@ -179,7 +179,9 @@ export function createApiApp() {
       const cleaned = apiKey.trim();
       serverYoutubeApiKey = cleaned;
       const isSecure = req.headers['x-forwarded-proto'] === 'https' || req.secure;
-      const cookieFlags = `HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${isSecure ? '; Secure' : ''}`;
+      const cookieFlags = isSecure
+        ? 'HttpOnly; SameSite=None; Secure; Path=/; Max-Age=2592000'
+        : 'HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000';
       res.setHeader('Set-Cookie', `vp_yt_key=${encodeURIComponent(cleaned)}; ${cookieFlags}`);
       res.json({ success: true, message: 'API key configured successfully on server.' });
     } else {
@@ -211,30 +213,59 @@ export function createApiApp() {
     const query = parseYouTubeChannelQuery(rawQuery);
 
     try {
-      let apiParam = '';
-      if (query.startsWith('UC') && query.length === 24) {
-        apiParam = `id=${query}`;
-      } else if (query.startsWith('@')) {
-        apiParam = `forHandle=${query}`;
-      } else {
-        apiParam = `forHandle=@${query.replace('@', '')}`;
+      const hasSpaces = /\s/.test(rawQuery) && !rawQuery.includes('youtube.com') && !rawQuery.includes('youtu.be');
+      let item: any = null;
+
+      if (!hasSpaces) {
+        let apiParam = '';
+        if (query.startsWith('UC') && query.length === 24) {
+          apiParam = `id=${query}`;
+        } else if (query.startsWith('@')) {
+          apiParam = `forHandle=${encodeURIComponent(query)}`;
+        } else {
+          apiParam = `forHandle=${encodeURIComponent(`@${query.replace('@', '')}`)}`;
+        }
+
+        const channelUrl = `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&${apiParam}&key=${activeKey}`;
+        const response = await fetch(channelUrl);
+        const data = await response.json();
+
+        if (!response.ok) {
+          return res.status(response.status).json({
+            error: data.error?.message || 'Failed to fetch channel from YouTube API.'
+          });
+        }
+        item = data.items?.[0] || null;
       }
 
-      const channelUrl = `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&${apiParam}&key=${activeKey}`;
-      const response = await fetch(channelUrl);
-      const data = await response.json();
+      // Fallback: search by channel display name (e.g. "Pope's house Studio")
+      if (!item) {
+        const cleanSearchTerm = rawQuery.replace(/^@/, '');
+        const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=channel&q=${encodeURIComponent(cleanSearchTerm)}&maxResults=1&key=${activeKey}`;
+        const searchRes = await fetch(searchUrl);
+        const searchData = await searchRes.json();
 
-      if (!response.ok) {
-        return res.status(response.status).json({
-          error: data.error?.message || 'Failed to fetch channel from YouTube API.'
-        });
+        if (!searchRes.ok) {
+          return res.status(searchRes.status).json({
+            error: searchData.error?.message || 'Failed to search channel from YouTube API.'
+          });
+        }
+
+        const foundChannelId = searchData.items?.[0]?.id?.channelId || searchData.items?.[0]?.snippet?.channelId;
+        if (foundChannelId) {
+          const byIdRes = await fetch(
+            `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&id=${encodeURIComponent(foundChannelId)}&key=${activeKey}`
+          );
+          const byIdData = await byIdRes.json();
+          if (byIdRes.ok && byIdData.items?.[0]) {
+            item = byIdData.items[0];
+          }
+        }
       }
 
-      if (!data.items || data.items.length === 0) {
-        return res.status(404).json({ error: `Channel not found for query "${rawQuery}" (parsed as "${query}"). Please verify the URL or handle.` });
+      if (!item) {
+        return res.status(404).json({ error: `Channel not found for query "${rawQuery}". Please verify the channel name, @handle, or URL.` });
       }
-
-      const item = data.items[0];
       res.json({
         mock: false,
         channel: {
@@ -270,26 +301,48 @@ export function createApiApp() {
     }
 
     try {
-      const playlistUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId=${playlistId}${pageToken ? `&pageToken=${pageToken}` : ''}&key=${activeKey}`;
-      const plResponse = await fetch(playlistUrl);
-      const plData = await plResponse.json();
+      const allVideoIds: string[] = [];
+      let currentToken = pageToken;
+      let pagesFetched = 0;
+      const maxPages = pageToken ? 1 : 4; // Up to 200 videos automatically on initial channel load
+      let lastNextPageToken: string | null = null;
 
-      if (!plResponse.ok) {
-        return res.status(plResponse.status).json({ error: plData.error?.message || 'Failed to fetch playlist items.' });
+      while (pagesFetched < maxPages) {
+        const playlistUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId=${playlistId}${currentToken ? `&pageToken=${currentToken}` : ''}&key=${activeKey}`;
+        const plResponse = await fetch(playlistUrl);
+        const plData = await plResponse.json();
+
+        if (!plResponse.ok) {
+          return res.status(plResponse.status).json({ error: plData.error?.message || 'Failed to fetch playlist items.' });
+        }
+
+        const items = plData.items || [];
+        const pageIds = items.map((item: any) => item.contentDetails?.videoId).filter(Boolean);
+        allVideoIds.push(...pageIds);
+        lastNextPageToken = plData.nextPageToken || null;
+        pagesFetched += 1;
+
+        if (!lastNextPageToken) break;
+        currentToken = lastNextPageToken;
       }
 
-      const items = plData.items || [];
-      const videoIds = items.map((item: any) => item.contentDetails.videoId).filter(Boolean);
-
-      if (videoIds.length === 0) {
+      if (allVideoIds.length === 0) {
         return res.json({ mock: false, videos: [], nextPageToken: null });
       }
 
-      const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,status,statistics&id=${videoIds.join(',')}&key=${activeKey}`;
-      const vResponse = await fetch(detailsUrl);
-      const vData = await vResponse.json();
+      // Fetch full details in chunks of 50 (YouTube videos endpoint max)
+      const detailItems: any[] = [];
+      for (let i = 0; i < allVideoIds.length; i += 50) {
+        const chunk = allVideoIds.slice(i, i + 50);
+        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,status,statistics&id=${chunk.join(',')}&key=${activeKey}`;
+        const vResponse = await fetch(detailsUrl);
+        const vData = await vResponse.json();
+        if (vResponse.ok && Array.isArray(vData.items)) {
+          detailItems.push(...vData.items);
+        }
+      }
 
-      const videos = (vData.items || []).map((v: any) => {
+      const videos = detailItems.map((v: any) => {
         const durationIso = v.contentDetails.duration || 'PT0S';
         const match = durationIso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
         const hours = parseInt(match?.[1] || '0', 10);
@@ -324,7 +377,7 @@ export function createApiApp() {
       res.json({
         mock: false,
         videos,
-        nextPageToken: plData.nextPageToken || null
+        nextPageToken: lastNextPageToken
       });
     } catch (err: any) {
       console.error('YouTube API video fetch error:', err);

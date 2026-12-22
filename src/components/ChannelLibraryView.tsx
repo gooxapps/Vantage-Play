@@ -36,7 +36,7 @@ interface ChannelLibraryViewProps {
   returningAlert: ReturningAlert | null;
   onDismissReturningAlert: () => void;
   onToggleInclude: (id: string) => void;
-  onSelectAll: (include: boolean) => void;
+  onSelectAll: (include: boolean, targetIds?: string[]) => void;
   onAddChannel: (channelUrl: string, autoAssignBuiltIn?: boolean, autoExpandSlots?: boolean) => Promise<void>;
   onRemoveChannel: (channelId: string) => void;
   onRefreshChannel: (channelId: string) => Promise<void>;
@@ -125,9 +125,14 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
   };
 
   const handleTriggerAutoAssign = () => {
+    if (includedCount === 0) {
+      setErrorMessage('Select at least one video first before pushing to players.');
+      return;
+    }
     if (onAutoAssignAllToBuiltIn) {
+      setErrorMessage(null);
       onAutoAssignAllToBuiltIn();
-      setSuccessMessage('Successfully assigned all eligible channel videos to player slots using Built-in Player mode!');
+      setSuccessMessage(`Pushed ${includedCount} selected video${includedCount === 1 ? '' : 's'} to player slots (excluded videos left out).`);
       setTimeout(() => setSuccessMessage(null), 4000);
     }
   };
@@ -241,10 +246,11 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
             {videos.length > 0 && onAutoAssignAllToBuiltIn && (
               <button
                 onClick={handleTriggerAutoAssign}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs transition-all whitespace-nowrap"
+                disabled={includedCount === 0}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs transition-all whitespace-nowrap"
               >
                 <Zap className="w-3.5 h-3.5 fill-white" />
-                <span>Assign All ({includedCount}) to Built-in Players</span>
+                <span>Push Selected ({includedCount}) to Players</span>
               </button>
             )}
           </div>
@@ -254,7 +260,7 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
           <div className="flex flex-col sm:flex-row gap-3">
             <input
               type="text"
-              placeholder="Paste YouTube channel URL, ID or handle (e.g. https://www.youtube.com/@EmmanuelKennyAdvisors/shorts)"
+              placeholder="Enter channel name (e.g. Pope's house Studio), @handle, or YouTube channel URL"
               value={inputUrl}
               onChange={(e) => setInputUrl(e.target.value)}
               disabled={isLoading}
@@ -512,8 +518,8 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
                   <option value="All">All Statuses</option>
                   <option value="Available">Available</option>
                   <option value="Unavailable">Unavailable</option>
-                  <option value="Included">Included</option>
-                  <option value="Excluded">Excluded</option>
+                  <option value="Included">Selected</option>
+                  <option value="Excluded">Unselected</option>
                 </select>
 
                 <select
@@ -532,34 +538,65 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
                   onClick={() => onSelectAll(true)}
                   className="bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 px-3 py-2 rounded-xl text-xs font-semibold"
                 >
-                  Include All
+                  Select All
                 </button>
                 <button
                   onClick={() => onSelectAll(false)}
                   className="bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 px-3 py-2 rounded-xl text-xs font-semibold"
                 >
-                  Exclude All
+                  Clear All
                 </button>
+
+                {onAutoAssignAllToBuiltIn && videos.length > 0 && (
+                  <button
+                    onClick={handleTriggerAutoAssign}
+                    disabled={includedCount === 0}
+                    className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold px-3.5 py-2 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs transition-all"
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    <span>Push Selected ({includedCount}) to Players</span>
+                  </button>
+                )}
               </div>
             </div>
+
+            {videos.length > 0 && (
+              <div className="px-6 py-2 bg-slate-50 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                <span>
+                  <strong className="text-slate-900">{includedCount}</strong> of <strong>{videos.length}</strong> videos selected for players ({videos.length - includedCount} unselected) — your selections stay saved.
+                </span>
+                <span className="text-slate-400">
+                  Tick only the videos you want, then click <strong>Push Selected</strong>.
+                </span>
+              </div>
+            )}
 
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200">
                   <tr>
-                    <th className="px-5 py-3">Video Title & ID</th>
+                    <th className="pl-5 pr-2 py-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={filteredVideos.length > 0 && filteredVideos.every(v => v.included)}
+                        onChange={(e) => onSelectAll(e.target.checked, filteredVideos.map(v => v.id))}
+                        title="Select or deselect all visible videos"
+                        className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500 cursor-pointer"
+                      />
+                    </th>
+                    <th className="px-4 py-3">Video Title & ID</th>
                     <th className="px-5 py-3">Channel</th>
                     <th className="px-5 py-3">Duration</th>
                     <th className="px-5 py-3 text-right">Views Before</th>
                     <th className="px-5 py-3 text-right">Views After</th>
                     <th className="px-5 py-3 text-right">Gained</th>
-                    <th className="px-5 py-3 text-right">Inclusion</th>
+                    <th className="px-5 py-3 text-right">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700 tabular-nums">
                   {filteredVideos.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-6 py-8 text-center text-slate-400">
+                      <td colSpan={8} className="px-6 py-8 text-center text-slate-400">
                         No videos found matching the current filters or search query. Connect a channel above to begin discovery.
                       </td>
                     </tr>
@@ -570,9 +607,30 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
                       const delta = formatViewDelta(beforeV, afterV);
 
                       return (
-                        <tr key={video.id} className="hover:bg-slate-50/80 transition-colors">
-                          <td className="px-5 py-3.5">
-                            <div className="font-bold text-slate-900 max-w-xs truncate">{video.title}</div>
+                        <tr
+                          key={video.id}
+                          className={`transition-colors ${
+                            video.included
+                              ? 'hover:bg-blue-50/40 bg-white'
+                              : 'hover:bg-slate-50 bg-slate-50/60 opacity-65'
+                          }`}
+                        >
+                          <td className="pl-5 pr-2 py-3.5">
+                            <input
+                              type="checkbox"
+                              checked={video.included}
+                              onChange={() => onToggleInclude(video.id)}
+                              className="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500 cursor-pointer"
+                            />
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <div
+                              onClick={() => onToggleInclude(video.id)}
+                              className="font-bold text-slate-900 max-w-xs truncate cursor-pointer hover:text-blue-600"
+                              title="Click to select or unselect this video"
+                            >
+                              {video.title}
+                            </div>
                             <div className="text-slate-400 font-mono text-[11px] mt-0.5">
                               {video.videoId} · {video.category} · {video.publicationDate}
                             </div>
@@ -602,18 +660,18 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
                               className={`px-3 py-1 rounded-lg font-semibold text-[11px] inline-flex items-center space-x-1 ${
                                 video.included 
                                   ? 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200' 
-                                  : 'bg-rose-100 text-rose-800 hover:bg-rose-200'
+                                  : 'bg-slate-200 text-slate-600 hover:bg-slate-300'
                               }`}
                             >
                               {video.included ? (
                                 <>
                                   <CheckCircle className="w-3 h-3" />
-                                  <span>Included</span>
+                                  <span>Selected</span>
                                 </>
                               ) : (
                                 <>
                                   <XCircle className="w-3 h-3" />
-                                  <span>Excluded</span>
+                                  <span>Unselected</span>
                                 </>
                               )}
                             </button>

@@ -11,7 +11,14 @@ import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
 import { Player, VideoItem, ConnectedChannel, RecentEvent, PlaybackHistoryRecord, AppSettings, ProxyItem, ChannelViewSnapshot } from './types';
 import { initialSettings } from './mockData';
-import { pickRandomPlaybackSpeed, syncAudioAndSpeedToWindow, syncPlayerAudioAndSpeed } from './utils/youtubeControl';
+import {
+  pickRandomPlaybackSpeed,
+  syncAudioAndSpeedToWindow,
+  syncPlayerAudioAndSpeed,
+  sendCommandToPlayerIframes,
+  postYouTubeCommand,
+  registerYouTubeListeners
+} from './utils/youtubeControl';
 import {
   loadViewSnapshots,
   mergeChannelViewSnapshot,
@@ -33,10 +40,31 @@ const initialWebshareRaw = `45.38.107.97:6014:fipnityt:smf26fi256z9
 
 const initialLoadedProxies = parseProxyLines(initialWebshareRaw);
 
+const STORAGE_KEYS = {
+  channels: 'vantage_channels_v1',
+  videos: 'vantage_videos_v1',
+  excludedVideoIds: 'vantage_excluded_video_ids_v1',
+  players: 'vantage_players_v1',
+  queues: 'vantage_queues_v1',
+  settings: 'vantage_settings_v1',
+  history: 'vantage_history_v1'
+};
+
+function safeReadStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [mobileOpen, setMobileOpen] = useState<boolean>(false);
   const [viewSnapshots, setViewSnapshots] = useState<Record<string, ChannelViewSnapshot>>(() => loadViewSnapshots());
+  const [excludedVideoIds, setExcludedVideoIds] = useState<string[]>(() => safeReadStorage<string[]>(STORAGE_KEYS.excludedVideoIds, []));
   const [returningChannelAlert, setReturningChannelAlert] = useState<{
     channelId: string;
     title: string;
@@ -55,121 +83,133 @@ export default function App() {
     });
   });
 
-  // Pure in-memory React state with assigned proxies
-  const [players, setPlayers] = useState<Player[]>([
-    {
-      id: 'p1',
-      name: 'Player A',
-      assignedVideoId: null,
-      assignedVideoTitle: null,
-      channelName: 'Not Connected',
-      status: 'Waiting',
-      durationSeconds: 1800,
-      currentSeconds: 0,
-      progressPercent: 0,
-      playbackMode: 'Built-in Dashboard Player',
-      queueIndex: 0,
-      completedCount: 0,
-      failedCount: 0,
-      skippedCount: 0,
-      roundsCompleted: 0,
-      volume: 25,
-      isMuted: false,
-      playbackRate: 1,
-      assignedProxy: initialLoadedProxies[0]
-    },
-    {
-      id: 'p2',
-      name: 'Player B',
-      assignedVideoId: null,
-      assignedVideoTitle: null,
-      channelName: 'Not Connected',
-      status: 'Waiting',
-      durationSeconds: 1800,
-      currentSeconds: 0,
-      progressPercent: 0,
-      playbackMode: 'Built-in Dashboard Player',
-      queueIndex: 0,
-      completedCount: 0,
-      failedCount: 0,
-      skippedCount: 0,
-      roundsCompleted: 0,
-      volume: 25,
-      isMuted: false,
-      playbackRate: 1,
-      assignedProxy: initialLoadedProxies[1]
-    },
-    {
-      id: 'p3',
-      name: 'Player C',
-      assignedVideoId: null,
-      assignedVideoTitle: null,
-      channelName: 'Not Connected',
-      status: 'Waiting',
-      durationSeconds: 1800,
-      currentSeconds: 0,
-      progressPercent: 0,
-      playbackMode: 'Built-in Dashboard Player',
-      queueIndex: 0,
-      completedCount: 0,
-      failedCount: 0,
-      skippedCount: 0,
-      roundsCompleted: 0,
-      volume: 25,
-      isMuted: false,
-      playbackRate: 1,
-      assignedProxy: initialLoadedProxies[2]
-    },
-    {
-      id: 'p4',
-      name: 'Player D',
-      assignedVideoId: null,
-      assignedVideoTitle: null,
-      channelName: 'Not Connected',
-      status: 'Waiting',
-      durationSeconds: 1800,
-      currentSeconds: 0,
-      progressPercent: 0,
-      playbackMode: 'Built-in Dashboard Player',
-      queueIndex: 0,
-      completedCount: 0,
-      failedCount: 0,
-      skippedCount: 0,
-      roundsCompleted: 0,
-      volume: 25,
-      isMuted: false,
-      playbackRate: 1,
-      assignedProxy: initialLoadedProxies[3]
-    },
-    {
-      id: 'p5',
-      name: 'Player E',
-      assignedVideoId: null,
-      assignedVideoTitle: null,
-      channelName: 'Not Connected',
-      status: 'Waiting',
-      durationSeconds: 1800,
-      currentSeconds: 0,
-      progressPercent: 0,
-      playbackMode: 'Built-in Dashboard Player',
-      queueIndex: 0,
-      completedCount: 0,
-      failedCount: 0,
-      skippedCount: 0,
-      roundsCompleted: 0,
-      volume: 25,
-      isMuted: false,
-      playbackRate: 1,
-      assignedProxy: initialLoadedProxies[4]
+  // Hydrate players from localStorage cleanly (never auto-play on boot)
+  const [players, setPlayers] = useState<Player[]>(() => {
+    const saved = safeReadStorage<Player[] | null>(STORAGE_KEYS.players, null);
+    if (Array.isArray(saved) && saved.length > 0) {
+      return saved.map(p => ({
+        ...p,
+        status: p.status === 'Playing' ? 'Paused' : p.status,
+        ytSyncVerified: false,
+        ytPlayerState: -1,
+        currentSessionWatchSeconds: 0
+      }));
     }
-  ]);
+    return [
+      {
+        id: 'p1',
+        name: 'Player A',
+        assignedVideoId: null,
+        assignedVideoTitle: null,
+        channelName: 'Not Connected',
+        status: 'Waiting',
+        durationSeconds: 0,
+        currentSeconds: 0,
+        progressPercent: 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        roundsCompleted: 0,
+        volume: 25,
+        isMuted: false,
+        playbackRate: 1,
+        assignedProxy: initialLoadedProxies[0]
+      },
+      {
+        id: 'p2',
+        name: 'Player B',
+        assignedVideoId: null,
+        assignedVideoTitle: null,
+        channelName: 'Not Connected',
+        status: 'Waiting',
+        durationSeconds: 0,
+        currentSeconds: 0,
+        progressPercent: 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        roundsCompleted: 0,
+        volume: 25,
+        isMuted: false,
+        playbackRate: 1,
+        assignedProxy: initialLoadedProxies[1]
+      },
+      {
+        id: 'p3',
+        name: 'Player C',
+        assignedVideoId: null,
+        assignedVideoTitle: null,
+        channelName: 'Not Connected',
+        status: 'Waiting',
+        durationSeconds: 0,
+        currentSeconds: 0,
+        progressPercent: 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        roundsCompleted: 0,
+        volume: 25,
+        isMuted: false,
+        playbackRate: 1,
+        assignedProxy: initialLoadedProxies[2]
+      },
+      {
+        id: 'p4',
+        name: 'Player D',
+        assignedVideoId: null,
+        assignedVideoTitle: null,
+        channelName: 'Not Connected',
+        status: 'Waiting',
+        durationSeconds: 0,
+        currentSeconds: 0,
+        progressPercent: 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        roundsCompleted: 0,
+        volume: 25,
+        isMuted: false,
+        playbackRate: 1,
+        assignedProxy: initialLoadedProxies[3]
+      },
+      {
+        id: 'p5',
+        name: 'Player E',
+        assignedVideoId: null,
+        assignedVideoTitle: null,
+        channelName: 'Not Connected',
+        status: 'Waiting',
+        durationSeconds: 0,
+        currentSeconds: 0,
+        progressPercent: 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        roundsCompleted: 0,
+        volume: 25,
+        isMuted: false,
+        playbackRate: 1,
+        assignedProxy: initialLoadedProxies[4]
+      }
+    ];
+  });
 
-  const [videos, setVideos] = useState<VideoItem[]>([]);
-  const [channels, setChannels] = useState<ConnectedChannel[]>([]);
-  const [playerQueues, setPlayerQueues] = useState<Record<string, string[]>>({});
+  const [videos, setVideos] = useState<VideoItem[]>(() => safeReadStorage<VideoItem[]>(STORAGE_KEYS.videos, []));
+  const [channels, setChannels] = useState<ConnectedChannel[]>(() => safeReadStorage<ConnectedChannel[]>(STORAGE_KEYS.channels, []));
+  const [playerQueues, setPlayerQueues] = useState<Record<string, string[]>>(() => safeReadStorage<Record<string, string[]>>(STORAGE_KEYS.queues, {}));
   const [events, setEvents] = useState<RecentEvent[]>([]);
-  const [history, setHistory] = useState<PlaybackHistoryRecord[]>([]);
-  const [settings, setSettings] = useState<AppSettings>({
+  const [history, setHistory] = useState<PlaybackHistoryRecord[]>(() => safeReadStorage<PlaybackHistoryRecord[]>(STORAGE_KEYS.history, []));
+  const [settings, setSettings] = useState<AppSettings>(() => ({
     ...initialSettings,
     playbackMode: 'Built-in Dashboard Player',
     playerCount: 5,
@@ -179,8 +219,37 @@ export default function App() {
     stopReadingTimeWhenEnded: true,
     masterVolume: 25,
     masterMuted: false,
-    randomizeSpeedOnRotate: false
-  });
+    randomizeSpeedOnRotate: false,
+    ...safeReadStorage<Partial<AppSettings>>(STORAGE_KEYS.settings, {})
+  }));
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.channels, JSON.stringify(channels)); } catch {}
+  }, [channels]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.videos, JSON.stringify(videos)); } catch {}
+  }, [videos]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.excludedVideoIds, JSON.stringify(excludedVideoIds)); } catch {}
+  }, [excludedVideoIds]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.players, JSON.stringify(players)); } catch {}
+  }, [players]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.queues, JSON.stringify(playerQueues)); } catch {}
+  }, [playerQueues]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings)); } catch {}
+  }, [settings]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(history)); } catch {}
+  }, [history]);
 
   // Live refs for YouTube postMessage listener so volume/speed sync never goes stale
   const playersRef = useRef(players);
@@ -190,6 +259,8 @@ export default function App() {
 
   // Prevent double-rotation when YouTube fires multiple ended events rapidly
   const rotatingLockRef = useRef<Record<string, number>>({});
+  // High-precision wall-clock timestamp ref so timers never drift from real time
+  const lastWallTickRef = useRef<number>(Date.now());
 
   // Master & Per-Player Audio Volume Controls (Never forces mute when lowering slider to 1%-3%)
   const handleMasterVolumeChange = (volume: number) => {
@@ -289,6 +360,16 @@ export default function App() {
     setEvents(evs => [ev, ...evs.slice(0, 49)]);
   };
 
+  const formatSessionSeconds = (secs: number) => {
+    const whole = Math.max(0, Math.round(secs));
+    const h = Math.floor(whole / 3600);
+    const m = Math.floor((whole % 3600) / 60);
+    const s = whole % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+    if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+    return `${s}s`;
+  };
+
   // Auto-Rotation Engine: Rotates a player to their next video in sequence
   const handleRotatePlayerToNext = (playerId: string, forceManual = false) => {
     const nowMs = Date.now();
@@ -301,13 +382,39 @@ export default function App() {
       const p = prevPlayers.find(item => item.id === playerId);
       if (!p) return prevPlayers;
 
+      const sessionWatchSec = Math.round(p.currentSessionWatchSeconds ?? 0);
+      const endTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+
+      if (p.assignedVideoId && sessionWatchSec > 0) {
+        const histItem: PlaybackHistoryRecord = {
+          id: `h_${Date.now()}_${p.id}`,
+          playerName: p.name,
+          videoId: p.assignedVideoId,
+          videoTitle: p.assignedVideoTitle || 'Video',
+          channelName: p.channelName,
+          sessionStart: p.sessionStartTime || endTimeStr,
+          sessionEnd: endTimeStr,
+          accumulatedTime: formatSessionSeconds(sessionWatchSec),
+          watchSeconds: sessionWatchSec,
+          completionStatus: forceManual ? 'Skipped' : 'Completed'
+        };
+        setHistory(h => [histItem, ...h.slice(0, 199)]);
+      }
+
       // 1. Get current video queue
       const q = playerQueues[playerId] || [];
       const eligibleVideos = videos.filter(v => v.included && v.availability === 'Available');
       const videoList = q.length > 0 ? q : eligibleVideos.map(v => v.id);
 
       if (videoList.length === 0) {
-        return prevPlayers.map(item => item.id === playerId ? { ...item, status: 'Ended', currentSeconds: item.durationSeconds, progressPercent: 100 } : item);
+        return prevPlayers.map(item => item.id === playerId ? {
+          ...item,
+          status: 'Ended',
+          ytPlayerState: 0,
+          currentSessionWatchSeconds: 0,
+          currentSeconds: item.durationSeconds,
+          progressPercent: 100
+        } : item);
       }
 
       // 2. Next queue index
@@ -315,11 +422,9 @@ export default function App() {
       let nextRounds = p.roundsCompleted || 0;
 
       if (nextIndex >= videoList.length) {
-        // 1 full round of all videos finished!
         nextIndex = 0;
         nextRounds += 1;
 
-        // Check target rounds (e.g. 50 rounds)
         const targetRounds = settings.maxRotationRounds || 0;
         if (targetRounds > 0 && nextRounds >= targetRounds) {
           const finishEv: RecentEvent = {
@@ -334,8 +439,10 @@ export default function App() {
           return prevPlayers.map(item => item.id === playerId ? {
             ...item,
             status: 'Ended',
+            ytPlayerState: 0,
             roundsCompleted: nextRounds,
-            completedCount: item.completedCount + 1,
+            completedCount: item.completedCount + (forceManual ? 0 : 1),
+            currentSessionWatchSeconds: 0,
             currentSeconds: item.durationSeconds,
             progressPercent: 100
           } : item);
@@ -345,20 +452,6 @@ export default function App() {
       // 3. Select next video in rotation (A -> B -> C -> D ...)
       const nextVidId = videoList[nextIndex];
       const nextVid = videos.find(v => v.id === nextVidId || v.videoId === nextVidId) || eligibleVideos[nextIndex % eligibleVideos.length];
-
-      // 4. Record to history
-      const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const histItem: PlaybackHistoryRecord = {
-        id: `h_${Date.now()}_${p.id}`,
-        playerName: p.name,
-        videoTitle: p.assignedVideoTitle || 'Video',
-        channelName: p.channelName,
-        sessionStart: now,
-        sessionEnd: now,
-        accumulatedTime: `${Math.floor(p.currentSeconds / 60)}m ${p.currentSeconds % 60}s`,
-        completionStatus: 'Completed'
-      };
-      setHistory(h => [histItem, ...h.slice(0, 99)]);
 
       const rotateEv: RecentEvent = {
         id: `e_${Date.now()}_${p.id}`,
@@ -374,11 +467,15 @@ export default function App() {
         assignedVideoId: nextVid?.id || null,
         assignedVideoTitle: nextVid?.title || null,
         channelName: nextVid?.channelName || item.channelName,
-        durationSeconds: nextVid?.durationSeconds || 1800,
+        durationSeconds: nextVid?.durationSeconds || 0,
         currentSeconds: 0,
+        currentSessionWatchSeconds: 0,
+        sessionStartTime: endTimeStr,
+        ytPlayerState: -1,
+        ytSyncVerified: false,
         progressPercent: 0,
         queueIndex: nextIndex,
-        completedCount: item.completedCount + 1,
+        completedCount: item.completedCount + (forceManual ? 0 : 1),
         roundsCompleted: nextRounds,
         playbackRate: settings.randomizeSpeedOnRotate ? pickRandomPlaybackSpeed(item.playbackRate) : (item.playbackRate ?? 1),
         status: 'Playing'
@@ -404,20 +501,42 @@ export default function App() {
     setEvents(evs => [ev, ...evs]);
   };
 
-  // Active Playback Timer & Auto-Rotation Trigger
+  // High-Precision Real-Time Watch Clock (Counts ONLY while actively playing & verified in YouTube iframe)
   useEffect(() => {
+    lastWallTickRef.current = Date.now();
     const timer = setInterval(() => {
+      const nowMs = Date.now();
+      const dtSec = Math.min(2.5, Math.max(0, (nowMs - lastWallTickRef.current) / 1000));
+      lastWallTickRef.current = nowMs;
+
+      if (dtSec <= 0) return;
+
       setPlayers(prevPlayers => {
         const playersToRotate: string[] = [];
 
         const updated: Player[] = prevPlayers.map((p): Player => {
-          // Only read time while actively Playing; never read time if Stopped, Paused, Waiting, or Ended
-          if (p.status !== 'Playing') {
+          if (p.status !== 'Playing' || !p.assignedVideoId) {
             return p;
           }
 
-          const targetDuration = p.durationSeconds > 0 ? p.durationSeconds : 1800;
-          if (p.currentSeconds >= targetDuration) {
+          // Re-register YouTube listeners if iframe hasn't sent initial telemetry yet
+          if (p.playbackMode === 'Built-in Dashboard Player' && !p.ytSyncVerified) {
+            const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${p.id}"]`);
+            iframes.forEach(iframe => {
+              registerYouTubeListeners(iframe.contentWindow, p.id);
+              postYouTubeCommand(iframe.contentWindow, 'playVideo', []);
+            });
+            // Do NOT fabricate fake watch seconds while video hasn't actually started playing!
+            return p;
+          }
+
+          // In Built-in Dashboard Player mode, only count time while YouTube playerState === 1 (Playing)
+          if (p.playbackMode === 'Built-in Dashboard Player' && p.ytPlayerState !== 1) {
+            return p;
+          }
+
+          const targetDuration = p.durationSeconds > 0 ? p.durationSeconds : 0;
+          if (targetDuration > 0 && p.currentSeconds >= targetDuration) {
             if (settings.autoRotateOnEnd) {
               playersToRotate.push(p.id);
               return p;
@@ -425,42 +544,72 @@ export default function App() {
             return {
               ...p,
               status: 'Ended',
+              ytPlayerState: 0,
               currentSeconds: targetDuration,
               progressPercent: 100
             };
           }
 
           const speed = p.playbackRate || 1;
-          const nextSec = Math.min(targetDuration, p.currentSeconds + speed);
-          const nextTotal = (p.totalWatchSeconds ?? Math.floor(p.currentSeconds)) + 1;
+          const nextContentPos = targetDuration > 0
+            ? Math.min(targetDuration, p.currentSeconds + dtSec * speed)
+            : p.currentSeconds + dtSec * speed;
+          const contentDelta = Math.max(0, nextContentPos - p.currentSeconds);
+          const actualRealDelta = speed > 0 ? Math.min(dtSec, contentDelta / speed) : dtSec;
 
-          if (nextSec >= targetDuration) {
-            // Video finished! Stop reading time past duration
+          const nextTotalWatch = (p.totalWatchSeconds ?? 0) + actualRealDelta;
+          const nextTotalContent = (p.totalContentSeconds ?? 0) + contentDelta;
+          const nextSessionWatch = (p.currentSessionWatchSeconds ?? 0) + actualRealDelta;
+          const prog = targetDuration > 0 ? Math.min(100, Math.round((nextContentPos / targetDuration) * 100)) : 0;
+
+          if (targetDuration > 0 && nextContentPos >= targetDuration) {
             if (settings.autoRotateOnEnd) {
               playersToRotate.push(p.id);
               return {
                 ...p,
                 currentSeconds: targetDuration,
-                totalWatchSeconds: nextTotal,
-                progressPercent: 100
-              };
-            } else {
-              // Auto-rotate disabled: stop reading time and mark Ended
-              return {
-                ...p,
-                status: 'Ended',
-                currentSeconds: targetDuration,
-                totalWatchSeconds: nextTotal,
+                totalWatchSeconds: nextTotalWatch,
+                totalContentSeconds: nextTotalContent,
+                currentSessionWatchSeconds: nextSessionWatch,
                 progressPercent: 100
               };
             }
+            const endTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+            const roundedSession = Math.round(nextSessionWatch);
+            if (roundedSession > 0) {
+              const histItem: PlaybackHistoryRecord = {
+                id: `h_${Date.now()}_${p.id}`,
+                playerName: p.name,
+                videoId: p.assignedVideoId,
+                videoTitle: p.assignedVideoTitle || 'Video',
+                channelName: p.channelName,
+                sessionStart: p.sessionStartTime || endTimeStr,
+                sessionEnd: endTimeStr,
+                accumulatedTime: formatSessionSeconds(roundedSession),
+                watchSeconds: roundedSession,
+                completionStatus: 'Completed'
+              };
+              setHistory(h => [histItem, ...h.slice(0, 199)]);
+            }
+            return {
+              ...p,
+              status: 'Ended',
+              ytPlayerState: 0,
+              completedCount: p.completedCount + 1,
+              currentSeconds: targetDuration,
+              totalWatchSeconds: nextTotalWatch,
+              totalContentSeconds: nextTotalContent,
+              currentSessionWatchSeconds: 0,
+              progressPercent: 100
+            };
           }
 
-          const prog = Math.min(100, Math.round((nextSec / targetDuration) * 100));
           return {
             ...p,
-            currentSeconds: nextSec,
-            totalWatchSeconds: nextTotal,
+            currentSeconds: nextContentPos,
+            totalWatchSeconds: nextTotalWatch,
+            totalContentSeconds: nextTotalContent,
+            currentSessionWatchSeconds: nextSessionWatch,
             progressPercent: prog
           };
         });
@@ -473,7 +622,7 @@ export default function App() {
 
         return updated;
       });
-    }, 1000);
+    }, 500);
 
     return () => clearInterval(timer);
   }, [settings.autoRotateOnEnd, settings.maxRotationRounds, playerQueues, videos]);
@@ -489,7 +638,7 @@ export default function App() {
       if (typeof event.data === 'string') {
         try {
           payload = JSON.parse(event.data);
-        } catch (e) {
+        } catch {
           return;
         }
       } else if (typeof event.data === 'object' && event.data !== null) {
@@ -510,42 +659,59 @@ export default function App() {
 
       if (!targetPlayerId) return;
 
-      // 0. Sync initial volume (without muting) and playbackRate when YouTube iframe becomes ready
       if (payload.event === 'onReady') {
         const matchedPlayer = playersRef.current.find(p => p.id === targetPlayerId);
         if (matchedPlayer) {
+          registerYouTubeListeners(event.source as Window, matchedPlayer.id);
           syncAudioAndSpeedToWindow(
             event.source as Window,
             matchedPlayer,
             settingsRef.current.masterVolume,
             settingsRef.current.masterMuted
           );
+          if (matchedPlayer.status === 'Playing') {
+            postYouTubeCommand(event.source as Window, 'playVideo', []);
+          }
         }
-      }
-
-      // 1. Sync real duration & currentTime from YouTube IFrame API
-      if (payload.event === 'infoDelivery' && payload.info) {
-        const realDuration = payload.info.duration ? Math.round(payload.info.duration) : 0;
-        const realCurrent = typeof payload.info.currentTime === 'number' ? Math.round(payload.info.currentTime) : null;
-
-        if (realDuration > 0 || realCurrent !== null) {
-          setPlayers(prev => prev.map(p => {
-            if (p.id !== targetPlayerId) return p;
-            const nextDur = realDuration > 0 ? realDuration : p.durationSeconds;
-            const nextCur = realCurrent !== null && Math.abs(realCurrent - p.currentSeconds) > 2
-              ? Math.min(nextDur, realCurrent)
-              : p.currentSeconds;
-            const prog = nextDur > 0 ? Math.min(100, Math.round((nextCur / nextDur) * 100)) : p.progressPercent;
-            return { ...p, durationSeconds: nextDur, currentSeconds: nextCur, progressPercent: prog };
-          }));
-        }
+        setPlayers(prev => prev.map(p => p.id === targetPlayerId ? { ...p, ytSyncVerified: true } : p));
       }
 
       const playerState =
         payload.event === 'infoDelivery' ? payload.info?.playerState :
         payload.event === 'onStateChange' ? payload.info : undefined;
 
-      // When playback starts playing (1), ensure volume & fast-forward speed remain synced
+      // Sync real duration, real currentTime, and real YouTube playback state
+      if (payload.event === 'infoDelivery' && payload.info) {
+        const realDuration = payload.info.duration ? Math.round(payload.info.duration) : 0;
+        const realCurrent = typeof payload.info.currentTime === 'number' ? payload.info.currentTime : null;
+
+        setPlayers(prev => prev.map(p => {
+          if (p.id !== targetPlayerId) return p;
+          const nextDur = realDuration > 0 ? realDuration : p.durationSeconds;
+          const nextYtState = typeof playerState === 'number' ? playerState : p.ytPlayerState;
+          let nextCur = p.currentSeconds;
+          if (realCurrent !== null && (Math.abs(realCurrent - p.currentSeconds) > 0.75 || nextYtState === 1)) {
+            nextCur = nextDur > 0 ? Math.min(nextDur, realCurrent) : realCurrent;
+          }
+          const prog = nextDur > 0 ? Math.min(100, Math.round((nextCur / nextDur) * 100)) : p.progressPercent;
+          return {
+            ...p,
+            durationSeconds: nextDur,
+            currentSeconds: nextCur,
+            progressPercent: prog,
+            ytSyncVerified: true,
+            ytPlayerState: nextYtState
+          };
+        }));
+      } else if (typeof playerState === 'number') {
+        setPlayers(prev => prev.map(p => p.id === targetPlayerId ? {
+          ...p,
+          ytSyncVerified: true,
+          ytPlayerState: playerState
+        } : p));
+      }
+
+      // When YouTube confirms Playing (1), sync audio/speed & stamp session start if needed
       if (playerState === 1) {
         const matchedPlayer = playersRef.current.find(p => p.id === targetPlayerId);
         if (matchedPlayer) {
@@ -555,27 +721,56 @@ export default function App() {
             settingsRef.current.masterVolume,
             settingsRef.current.masterMuted
           );
+          if (!matchedPlayer.sessionStartTime) {
+            const startStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+            setPlayers(prev => prev.map(p => p.id === targetPlayerId ? { ...p, sessionStartTime: p.sessionStartTime || startStr } : p));
+          }
         }
       }
 
-      // 2. If user clicked Pause inside the YouTube player, stop reading time
+      // If paused inside YouTube player (2), stop reading time immediately
       if (playerState === 2) {
         setPlayers(prev => prev.map(p => {
-          if (p.id === targetPlayerId && p.status === 'Playing' && p.currentSeconds > 1) {
-            return { ...p, status: 'Paused' };
+          if (p.id === targetPlayerId && p.status === 'Playing' && p.currentSeconds > 0.5) {
+            return { ...p, status: 'Paused', ytPlayerState: 2 };
           }
           return p;
         }));
       }
 
-      // 3. Detect video ended (playerState === 0)
+      // Detect video ended (0): immediately stop reading time or advance to next video
       if (playerState === 0) {
         if (settings.autoRotateOnEnd) {
           handleRotatePlayerToNext(targetPlayerId);
         } else {
           setPlayers(prev => prev.map(p => {
             if (p.id === targetPlayerId && p.status === 'Playing') {
-              return { ...p, status: 'Ended', currentSeconds: p.durationSeconds, progressPercent: 100 };
+              const endTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+              const roundedSession = Math.round(p.currentSessionWatchSeconds ?? 0);
+              if (p.assignedVideoId && roundedSession > 0) {
+                const histItem: PlaybackHistoryRecord = {
+                  id: `h_${Date.now()}_${p.id}`,
+                  playerName: p.name,
+                  videoId: p.assignedVideoId,
+                  videoTitle: p.assignedVideoTitle || 'Video',
+                  channelName: p.channelName,
+                  sessionStart: p.sessionStartTime || endTimeStr,
+                  sessionEnd: endTimeStr,
+                  accumulatedTime: formatSessionSeconds(roundedSession),
+                  watchSeconds: roundedSession,
+                  completionStatus: 'Completed'
+                };
+                setHistory(h => [histItem, ...h.slice(0, 199)]);
+              }
+              return {
+                ...p,
+                status: 'Ended',
+                ytPlayerState: 0,
+                completedCount: p.completedCount + 1,
+                currentSessionWatchSeconds: 0,
+                currentSeconds: p.durationSeconds,
+                progressPercent: 100
+              };
             }
             return p;
           }));
@@ -620,10 +815,18 @@ export default function App() {
       newQueues[p.id] = q;
 
       const assignedVid = eligibleVideos[idx % eligibleVideos.length];
+      const videoChanged = p.assignedVideoId !== assignedVid.id;
       p.assignedVideoId = assignedVid.id;
       p.assignedVideoTitle = assignedVid.title;
       p.channelName = assignedVid.channelName;
-      p.durationSeconds = assignedVid.durationSeconds || 1800;
+      p.durationSeconds = assignedVid.durationSeconds || 0;
+      if (videoChanged) {
+        p.currentSeconds = 0;
+        p.currentSessionWatchSeconds = 0;
+        p.progressPercent = 0;
+        p.ytSyncVerified = false;
+        p.ytPlayerState = -1;
+      }
       p.playbackMode = settings.playbackMode || 'Built-in Dashboard Player';
       p.queueIndex = 0;
       if (!p.assignedProxy && proxies.length > 0) {
@@ -674,6 +877,7 @@ export default function App() {
       }
       newQueues[id] = q;
 
+      const isSameVideo = existingPlayer?.assignedVideoId === assignedVid.id;
       updatedPlayers.push({
         id,
         name,
@@ -681,9 +885,9 @@ export default function App() {
         assignedVideoTitle: assignedVid.title,
         channelName: assignedVid.channelName,
         status: existingPlayer?.status === 'Playing' ? 'Playing' : 'Waiting',
-        durationSeconds: assignedVid.durationSeconds || 1800,
-        currentSeconds: existingPlayer ? existingPlayer.currentSeconds : 0,
-        progressPercent: existingPlayer ? existingPlayer.progressPercent : 0,
+        durationSeconds: assignedVid.durationSeconds || 0,
+        currentSeconds: isSameVideo && existingPlayer ? existingPlayer.currentSeconds : 0,
+        progressPercent: isSameVideo && existingPlayer ? existingPlayer.progressPercent : 0,
         playbackMode: 'Built-in Dashboard Player',
         queueIndex: 0,
         completedCount: existingPlayer ? existingPlayer.completedCount : 0,
@@ -691,6 +895,10 @@ export default function App() {
         skippedCount: existingPlayer ? existingPlayer.skippedCount : 0,
         roundsCompleted: existingPlayer?.roundsCompleted || 0,
         totalWatchSeconds: existingPlayer?.totalWatchSeconds || 0,
+        totalContentSeconds: existingPlayer?.totalContentSeconds || 0,
+        currentSessionWatchSeconds: isSameVideo ? (existingPlayer?.currentSessionWatchSeconds || 0) : 0,
+        ytSyncVerified: isSameVideo ? existingPlayer?.ytSyncVerified : false,
+        ytPlayerState: isSameVideo ? existingPlayer?.ytPlayerState : -1,
         volume: existingPlayer?.volume ?? settings.masterVolume,
         isMuted: existingPlayer?.isMuted ?? settings.masterMuted,
         playbackRate: existingPlayer?.playbackRate ?? 1,
@@ -774,7 +982,7 @@ export default function App() {
               assignedVideoTitle: vid ? vid.title : 'No video assigned',
               channelName: vid ? vid.channelName : 'Not Connected',
               status: 'Waiting',
-              durationSeconds: vid?.durationSeconds || 1800,
+              durationSeconds: vid?.durationSeconds || 0,
               currentSeconds: 0,
               progressPercent: 0,
               playbackMode: updated.playbackMode || 'Built-in Dashboard Player',
@@ -784,6 +992,7 @@ export default function App() {
               skippedCount: 0,
               roundsCompleted: 0,
               totalWatchSeconds: 0,
+              totalContentSeconds: 0,
               volume: updated.masterVolume,
               isMuted: updated.masterMuted,
               playbackRate: 1,
@@ -817,7 +1026,16 @@ export default function App() {
       }
     }
 
-    setPlayers(prev => prev.map(p => ({ ...p, status: 'Playing' })));
+    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    lastWallTickRef.current = Date.now();
+    setPlayers(prev => {
+      const next = prev.map(p => {
+        sendCommandToPlayerIframes(p.id, 'playVideo');
+        syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted);
+        return { ...p, status: 'Playing' as const, sessionStartTime: p.sessionStartTime || nowStr };
+      });
+      return next;
+    });
     const newEvent: RecentEvent = {
       id: `e_${Date.now()}`,
       type: 'start',
@@ -833,7 +1051,13 @@ export default function App() {
     if (videos.length > 0 && !players.some(p => p.assignedVideoId)) {
       generateAndAssignQueues();
     }
-    setPlayers(prev => prev.map(p => ({ ...p, status: 'Playing' })));
+    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    lastWallTickRef.current = Date.now();
+    setPlayers(prev => prev.map(p => {
+      sendCommandToPlayerIframes(p.id, 'playVideo');
+      syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted);
+      return { ...p, status: 'Playing', sessionStartTime: p.sessionStartTime || nowStr };
+    }));
     const newEv: RecentEvent = {
       id: `e_${Date.now()}`,
       type: 'start',
@@ -845,11 +1069,14 @@ export default function App() {
   };
 
   const handlePauseAll = () => {
-    setPlayers(prev => prev.map(p => ({ ...p, status: 'Stopped' })));
+    setPlayers(prev => prev.map(p => {
+      sendCommandToPlayerIframes(p.id, 'pauseVideo');
+      return { ...p, status: 'Stopped', ytPlayerState: 2 };
+    }));
     const newEv: RecentEvent = {
       id: `e_${Date.now()}`,
       type: 'stopped',
-      message: 'Global command: Pause/Stop All executed.',
+      message: 'Global command: Pause/Stop All executed. Watch-time recording paused.',
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -857,9 +1084,14 @@ export default function App() {
   };
 
   const handleTogglePlayerStatus = (playerId: string) => {
+    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
     setPlayers(prev => prev.map(p => {
       if (p.id !== playerId) return p;
       const nextStatus = p.status === 'Playing' ? 'Stopped' : 'Playing';
+      sendCommandToPlayerIframes(p.id, nextStatus === 'Playing' ? 'playVideo' : 'pauseVideo');
+      if (nextStatus === 'Playing') {
+        syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted);
+      }
       const newEv: RecentEvent = {
         id: `e_${Date.now()}`,
         type: nextStatus === 'Playing' ? 'start' : 'stopped',
@@ -868,16 +1100,43 @@ export default function App() {
         timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
       };
       setEvents(evs => [newEv, ...evs]);
-      return { ...p, status: nextStatus };
+      return {
+        ...p,
+        status: nextStatus,
+        ytPlayerState: nextStatus === 'Playing' ? p.ytPlayerState : 2,
+        sessionStartTime: nextStatus === 'Playing' ? (p.sessionStartTime || nowStr) : p.sessionStartTime
+      };
     }));
   };
 
   const handleToggleIncludeVideo = (videoId: string) => {
-    setVideos(prev => prev.map(v => v.id === videoId ? { ...v, included: !v.included } : v));
+    setVideos(prev => {
+      const target = prev.find(v => v.id === videoId);
+      const nextIncluded = target ? !target.included : true;
+      if (target) {
+        setExcludedVideoIds(exPrev => {
+          const exSet = new Set(exPrev);
+          if (nextIncluded) exSet.delete(target.videoId);
+          else exSet.add(target.videoId);
+          return Array.from(exSet);
+        });
+      }
+      return prev.map(v => v.id === videoId ? { ...v, included: nextIncluded } : v);
+    });
   };
 
-  const handleSelectAllVideos = (include: boolean) => {
-    setVideos(prev => prev.map(v => ({ ...v, included: include })));
+  const handleSelectAllVideos = (include: boolean, targetIds?: string[]) => {
+    const idFilter = targetIds ? new Set(targetIds) : null;
+    setVideos(prev => {
+      const nextVideos = prev.map(v => {
+        if (idFilter && !idFilter.has(v.id)) return v;
+        return { ...v, included: include };
+      });
+      setExcludedVideoIds(
+        nextVideos.filter(v => !v.included).map(v => v.videoId)
+      );
+      return nextVideos;
+    });
   };
 
   const handleAddChannel = async (channelUrl: string, autoAssignBuiltIn = true, autoExpandSlots = true) => {
@@ -899,7 +1158,11 @@ export default function App() {
     setViewSnapshots(mergeResult.snapshots);
 
     const trackedChannel = mergeResult.annotatedChannel;
-    const trackedChannelVideos = mergeResult.annotatedVideos;
+    const excludedSet = new Set(excludedVideoIds);
+    const trackedChannelVideos = mergeResult.annotatedVideos.map(v => ({
+      ...v,
+      included: !excludedSet.has(v.videoId)
+    }));
 
     const updatedChannels = alreadyConnected
       ? channels.map(c => c.id === trackedChannel.id ? trackedChannel : c)
@@ -974,9 +1237,15 @@ export default function App() {
 
       setChannels(prev => prev.map(c => c.id === channelId ? mergeResult.annotatedChannel : c));
 
-      const updatedByVideoId = new Map(mergeResult.annotatedVideos.map(v => [v.videoId, v]));
+      const excludedSet = new Set(excludedVideoIds);
+      const annotatedWithSavedSelection = mergeResult.annotatedVideos.map(v => ({
+        ...v,
+        included: !excludedSet.has(v.videoId)
+      }));
+
+      const updatedByVideoId = new Map(annotatedWithSavedSelection.map(v => [v.videoId, v]));
       const mergedVideosList = [
-        ...mergeResult.annotatedVideos,
+        ...annotatedWithSavedSelection,
         ...videos.filter(v => !updatedByVideoId.has(v.videoId) && v.channelId !== channelId && v.channelName !== ch.title)
       ];
       setVideos(mergedVideosList);

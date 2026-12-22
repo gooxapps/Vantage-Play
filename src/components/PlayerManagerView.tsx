@@ -29,7 +29,7 @@ import {
 } from 'lucide-react';
 import { Player, VideoItem, AppSettings, PlaybackMode, ProxyItem } from '../types';
 import { BuiltInPlayerModal } from './BuiltInPlayerModal';
-import { syncAudioAndSpeedToWindow } from '../utils/youtubeControl';
+import { YouTubeSlotFrame } from './YouTubeSlotFrame';
 
 interface PlayerManagerViewProps {
   players: Player[];
@@ -140,7 +140,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
       assignedVideoTitle: assignedVid ? assignedVid.title : 'No video assigned',
       channelName: assignedVid ? assignedVid.channelName : 'Not Connected',
       status: 'Waiting',
-      durationSeconds: assignedVid?.durationSeconds || 1800,
+      durationSeconds: assignedVid?.durationSeconds || 0,
       currentSeconds: 0,
       progressPercent: 0,
       playbackMode: 'Built-in Dashboard Player',
@@ -181,7 +181,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
         assignedVideoTitle: vid.title,
         channelName: vid.channelName,
         status: 'Waiting',
-        durationSeconds: vid.durationSeconds || 1800,
+        durationSeconds: vid.durationSeconds || 0,
         currentSeconds: 0,
         progressPercent: 0,
         playbackMode: 'Built-in Dashboard Player',
@@ -219,7 +219,13 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
           ...p,
           assignedVideoId: value,
           assignedVideoTitle: selectedVideo ? selectedVideo.title : p.assignedVideoTitle,
-          channelName: selectedVideo ? selectedVideo.channelName : p.channelName
+          channelName: selectedVideo ? selectedVideo.channelName : p.channelName,
+          durationSeconds: selectedVideo?.durationSeconds || 0,
+          currentSeconds: 0,
+          currentSessionWatchSeconds: 0,
+          progressPercent: 0,
+          ytSyncVerified: false,
+          ytPlayerState: -1
         };
       }
       return { ...p, [field]: value };
@@ -393,29 +399,13 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
 
                   {/* YouTube IFrame Embed */}
                   <div className="relative w-full aspect-video bg-black">
-                    <iframe
+                    <YouTubeSlotFrame
+                      key={`${p.id}-${cleanVid}`}
                       id={`yt-iframe-grid-${p.id}`}
-                      data-player-id={p.id}
-                      key={`${p.id}-${cleanVid}-${p.status}`}
-                      src={`https://www.youtube-nocookie.com/embed/${cleanVid}?autoplay=${p.status === 'Playing' ? 1 : 0}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&mute=${(p.isMuted ?? settings.masterMuted) ? 1 : 0}&rel=0`}
-                      title={p.assignedVideoTitle || p.name}
-                      className="w-full h-full border-0"
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                      allowFullScreen
-                      onLoad={(e) => {
-                        try {
-                          e.currentTarget.contentWindow?.postMessage(
-                            JSON.stringify({ event: 'listening', id: p.id }),
-                            '*'
-                          );
-                          syncAudioAndSpeedToWindow(
-                            e.currentTarget.contentWindow,
-                            p,
-                            settings.masterVolume,
-                            settings.masterMuted
-                          );
-                        } catch (err) {}
-                      }}
+                      player={p}
+                      cleanVideoId={cleanVid}
+                      masterVolume={settings.masterVolume}
+                      masterMuted={settings.masterMuted}
                     />
                   </div>
 
@@ -834,29 +824,13 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
               {/* LIVE VISIBLE VIDEO SCREEN DIRECTLY IN CARD (NO HIDING!) */}
               {showInlineScreens && player.playbackMode === 'Built-in Dashboard Player' && (
                 <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden mb-3.5 shadow-sm border border-slate-900/10">
-                  <iframe
+                  <YouTubeSlotFrame
+                    key={`${player.id}-${getCleanYoutubeId(player.assignedVideoId)}`}
                     id={`yt-iframe-${player.id}`}
-                    data-player-id={player.id}
-                    key={`${player.id}-${player.assignedVideoId}-${player.status}`}
-                    src={`https://www.youtube-nocookie.com/embed/${getCleanYoutubeId(player.assignedVideoId)}?autoplay=${player.status === 'Playing' ? 1 : 0}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&mute=${(player.isMuted ?? settings.masterMuted) ? 1 : 0}&rel=0`}
-                    title={player.assignedVideoTitle || player.name}
-                    className="w-full h-full border-0"
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                    onLoad={(e) => {
-                      try {
-                        e.currentTarget.contentWindow?.postMessage(
-                          JSON.stringify({ event: 'listening', id: player.id }),
-                          '*'
-                        );
-                        syncAudioAndSpeedToWindow(
-                          e.currentTarget.contentWindow,
-                          player,
-                          settings.masterVolume,
-                          settings.masterMuted
-                        );
-                      } catch (err) {}
-                    }}
+                    player={player}
+                    cleanVideoId={getCleanYoutubeId(player.assignedVideoId)}
+                    masterVolume={settings.masterVolume}
+                    masterMuted={settings.masterMuted}
                   />
                 </div>
               )}
@@ -988,10 +962,12 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                     <span className="text-slate-400">Channel: </span>
                     <span className="font-medium text-slate-700">{player.channelName}</span>
                   </div>
-                  <span className="font-mono font-semibold text-slate-600">
-                    {Math.floor(Math.floor(player.currentSeconds) / 60).toString().padStart(2, '0')}:
-                    {(Math.floor(player.currentSeconds) % 60).toString().padStart(2, '0')} / {Math.floor((player.durationSeconds || 1800) / 60).toString().padStart(2, '0')}:
-                    {((player.durationSeconds || 1800) % 60).toString().padStart(2, '0')}
+                  <span className="font-mono font-semibold text-slate-600 tabular-nums">
+                    {Math.floor(player.currentSeconds) >= 3600 ? `${Math.floor(Math.floor(player.currentSeconds) / 3600)}:` : ''}
+                    {Math.floor((Math.floor(player.currentSeconds) % 3600) / 60).toString().padStart(2, '0')}:
+                    {(Math.floor(player.currentSeconds) % 60).toString().padStart(2, '0')} / {player.durationSeconds > 0
+                      ? `${player.durationSeconds >= 3600 ? `${Math.floor(player.durationSeconds / 3600)}:` : ''}${Math.floor((player.durationSeconds % 3600) / 60).toString().padStart(2, '0')}:${(player.durationSeconds % 60).toString().padStart(2, '0')}`
+                      : '--:--'}
                   </span>
                 </div>
               </div>

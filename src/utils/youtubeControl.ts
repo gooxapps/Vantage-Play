@@ -21,10 +21,25 @@ export function postYouTubeCommand(targetWindow: Window | null | undefined, func
   }
 }
 
+export function registerYouTubeListeners(targetWindow: Window | null | undefined, playerId: string) {
+  if (!targetWindow) return;
+  try {
+    targetWindow.postMessage(
+      JSON.stringify({ event: 'listening', id: playerId }),
+      '*'
+    );
+    postYouTubeCommand(targetWindow, 'addEventListener', ['onStateChange']);
+    postYouTubeCommand(targetWindow, 'addEventListener', ['onPlaybackRateChange']);
+  } catch {
+    // Ignore cross-origin errors
+  }
+}
+
 export function sendCommandToPlayerIframes(playerId: string, func: string, args: unknown[] = []) {
   if (typeof document === 'undefined') return;
   const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${playerId}"]`);
   iframes.forEach(iframe => {
+    registerYouTubeListeners(iframe.contentWindow, playerId);
     postYouTubeCommand(iframe.contentWindow, func, args);
   });
 }

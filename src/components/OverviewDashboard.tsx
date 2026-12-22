@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { Player, RecentEvent, AppSettings, VideoItem, ProxyItem } from '../types';
 import { BuiltInPlayerModal } from './BuiltInPlayerModal';
-import { syncAudioAndSpeedToWindow } from '../utils/youtubeControl';
+import { YouTubeSlotFrame } from './YouTubeSlotFrame';
 
 interface OverviewDashboardProps {
   players: Player[];
@@ -124,25 +124,29 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const pausedOrStoppedCount = players.filter(p => p.status === 'Paused' || p.status === 'Stopped' || p.status === 'Ended').length;
   const totalCompletedCount = players.reduce((acc, p) => acc + (p.completedCount || 0), 0);
   const totalRoundsCompleted = players.reduce((acc, p) => acc + (p.roundsCompleted || 0), 0);
-  const totalSeconds = players.reduce((acc, p) => acc + (p.totalWatchSeconds ?? Math.floor(p.currentSeconds) ?? 0), 0);
-  const totalAcceleratedSeconds = Math.floor(
-    players.reduce((acc, p) => acc + ((p.totalWatchSeconds ?? p.currentSeconds ?? 0) * (p.playbackRate ?? 1)), 0)
+  const totalSeconds = Math.floor(
+    players.reduce((acc, p) => acc + (p.totalWatchSeconds ?? 0), 0)
   );
+  const totalContentSeconds = Math.floor(
+    players.reduce((acc, p) => acc + (p.totalContentSeconds ?? p.totalWatchSeconds ?? 0), 0)
+  );
+  const verifiedPlayingCount = players.filter(p => p.status === 'Playing' && p.ytPlayerState === 1).length;
   const avgPlaybackRate = totalSlotsCount > 0
     ? (players.reduce((acc, p) => acc + (p.playbackRate ?? 1), 0) / totalSlotsCount).toFixed(2).replace(/\.00$/, '')
     : '1';
   const activeUtilizationPct = totalSlotsCount > 0 ? Math.round((currentlyPlayingCount / totalSlotsCount) * 100) : 0;
 
   const formatWatchTime = (totalSecs: number) => {
-    const hours = Math.floor(totalSecs / 3600);
-    const mins = Math.floor((totalSecs % 3600) / 60);
-    const secs = Math.floor(totalSecs % 60);
+    const whole = Math.max(0, Math.floor(totalSecs));
+    const hours = Math.floor(whole / 3600);
+    const mins = Math.floor((whole % 3600) / 60);
+    const secs = Math.floor(whole % 60);
     if (hours === 0 && mins === 0) return `${secs}s`;
     return `${hours}h ${mins}m ${String(secs).padStart(2, '0')}s`;
   };
 
   const watchTimeFormatted = formatWatchTime(totalSeconds);
-  const totalPlaybackFormatted = formatWatchTime(Math.max(totalSeconds, totalAcceleratedSeconds));
+  const totalPlaybackFormatted = formatWatchTime(totalContentSeconds);
 
   // SVG Radial Gauge calculations
   const gaugeRadius = 46;
@@ -213,8 +217,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               <h3 className="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1 tabular-nums">
                 {watchTimeFormatted}
               </h3>
-              <p className="text-[11px] text-slate-500 mt-1">
-                Verified watch duration logged
+              <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                {verifiedPlayingCount > 0
+                  ? `${verifiedPlayingCount} live YouTube stream(s) verified`
+                  : currentlyPlayingCount > 0 && settings.playbackMode === 'Built-in Dashboard Player'
+                  ? 'Awaiting YouTube stream start...'
+                  : 'Exact active playback time logged'}
               </p>
             </div>
             <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
@@ -229,7 +237,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 {totalPlaybackFormatted}
               </h3>
               <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-                Avg speed {avgPlaybackRate}x across active players
+                Avg {avgPlaybackRate}x · exact video time played
               </p>
             </div>
             <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
@@ -799,31 +807,15 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                           )}
                         </div>
 
-                        {/* VISIBLE VIDEO PLAYER SCREEN (No hiding!) */}
+                        {/* VISIBLE VIDEO PLAYER SCREEN (No hiding & no reset on pause!) */}
                         <div className="relative w-full aspect-video bg-black">
-                          <iframe
+                          <YouTubeSlotFrame
+                            key={`${player.id}-${cleanVid}`}
                             id={`yt-iframe-${player.id}`}
-                            data-player-id={player.id}
-                            key={`${player.id}-${cleanVid}-${player.status}`}
-                            src={`https://www.youtube-nocookie.com/embed/${cleanVid}?autoplay=${isPlaying ? 1 : 0}&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&mute=${(player.isMuted ?? settings.masterMuted) ? 1 : 0}&rel=0`}
-                            title={player.assignedVideoTitle || player.name}
-                            className="w-full h-full border-0"
-                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                            allowFullScreen
-                            onLoad={(e) => {
-                              try {
-                                e.currentTarget.contentWindow?.postMessage(
-                                  JSON.stringify({ event: 'listening', id: player.id }),
-                                  '*'
-                                );
-                                syncAudioAndSpeedToWindow(
-                                  e.currentTarget.contentWindow,
-                                  player,
-                                  settings.masterVolume,
-                                  settings.masterMuted
-                                );
-                              } catch (err) {}
-                            }}
+                            player={player}
+                            cleanVideoId={cleanVid}
+                            masterVolume={settings.masterVolume}
+                            masterMuted={settings.masterMuted}
                           />
                         </div>
 
@@ -833,11 +825,28 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             <span className="font-bold text-slate-200 truncate flex-1" title={player.assignedVideoTitle || 'No video assigned'}>
                               {player.assignedVideoTitle || 'No video assigned'}
                             </span>
-                            <span className="text-slate-400 text-[11px] font-mono shrink-0">
+                            <span className="text-slate-400 text-[11px] font-mono shrink-0 tabular-nums">
                               {Math.floor(Math.floor(player.currentSeconds) / 3600).toString().padStart(2, '0')}:
                               {Math.floor((Math.floor(player.currentSeconds) % 3600) / 60).toString().padStart(2, '0')}:
                               {(Math.floor(player.currentSeconds) % 60).toString().padStart(2, '0')}
+                              {player.durationSeconds > 0 && (
+                                <span className="text-slate-500">
+                                  {' '}/ {player.durationSeconds >= 3600 ? `${Math.floor(player.durationSeconds / 3600)}:` : ''}
+                                  {Math.floor((player.durationSeconds % 3600) / 60).toString().padStart(2, '0')}:
+                                  {(player.durationSeconds % 60).toString().padStart(2, '0')}
+                                </span>
+                              )}
                             </span>
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
+                            <span>
+                              {isPlaying && settings.playbackMode === 'Built-in Dashboard Player' && player.ytPlayerState !== 1
+                                ? 'Buffering / waiting for YouTube playback...'
+                                : `Recorded: ${formatWatchTime(player.totalWatchSeconds ?? 0)}`}
+                            </span>
+                            {isPlaying && player.ytPlayerState === 1 && (
+                              <span className="text-emerald-400 font-semibold">Live verified</span>
+                            )}
                           </div>
 
                           {/* Progress bar */}
