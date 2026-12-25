@@ -104,7 +104,7 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
     const origin = typeof window !== 'undefined' ? encodeURIComponent(window.location.origin) : '';
     const ytQ = mapPreferredQualityToYt(preferredQuality);
     const vqParam = ytQ !== 'default' ? `&vq=${ytQ}` : '';
-    return `https://www.youtube-nocookie.com/embed/${cleanVideoId}?autoplay=${initialAutoplay}&enablejsapi=1&origin=${origin}&mute=${initialMuted}&playsinline=1&iv_load_policy=3&modestbranding=1&rel=0${vqParam}`;
+    return `https://www.youtube.com/embed/${cleanVideoId}?autoplay=${initialAutoplay}&enablejsapi=1&origin=${origin}&mute=${initialMuted}&playsinline=1&iv_load_policy=3&modestbranding=1&rel=0${vqParam}`;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player.id, cleanVideoId]);
 
@@ -142,17 +142,23 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
           title={player.assignedVideoTitle || player.name}
           className={`relative z-0 ${className}`}
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+          referrerPolicy="strict-origin-when-cross-origin"
           allowFullScreen
           onLoad={(e) => {
             setIframeLoaded(true);
             const win = e.currentTarget.contentWindow;
-            registerYouTubeListeners(win, player.id);
-            syncAudioAndSpeedToWindow(win, player, masterVolume, masterMuted, preferredQuality);
-            if (player.status === 'Playing' && !player.proxyBlocked) {
-              postYouTubeCommand(win, 'playVideo', []);
-            } else if (player.proxyBlocked) {
-              postYouTubeCommand(win, 'pauseVideo', []);
-            }
+            const syncFrame = () => {
+              registerYouTubeListeners(win, player.id);
+              syncAudioAndSpeedToWindow(win, player, masterVolume, masterMuted, preferredQuality);
+              if (player.status === 'Playing' && !player.proxyBlocked) {
+                postYouTubeCommand(win, 'playVideo', []);
+              } else if (player.proxyBlocked) {
+                postYouTubeCommand(win, 'pauseVideo', []);
+              }
+            };
+            syncFrame();
+            setTimeout(syncFrame, 600);
+            setTimeout(syncFrame, 1800);
           }}
         />
       )}

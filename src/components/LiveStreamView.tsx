@@ -126,7 +126,7 @@ const LiveIframeCard: React.FC<LiveIframeCardProps> = ({
     const vqParam = ytQ !== 'default' ? `&vq=${ytQ}` : '';
     const initialAuto = isActive && !viewer.proxyBlocked ? 1 : 0;
     const initialMute = viewer.isMuted ? 1 : 0;
-    return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=${initialAuto}&enablejsapi=1&origin=${origin}&mute=${initialMute}&playsinline=1&iv_load_policy=3&modestbranding=1&rel=0${vqParam}`;
+    return `https://www.youtube.com/embed/${videoId}?autoplay=${initialAuto}&enablejsapi=1&origin=${origin}&mute=${initialMute}&playsinline=1&iv_load_policy=3&modestbranding=1&rel=0${vqParam}`;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewer.id, videoId]);
 
@@ -207,18 +207,24 @@ const LiveIframeCard: React.FC<LiveIframeCardProps> = ({
             title={`${title} — ${viewer.name}`}
             className="relative z-0 w-full h-full border-0"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            referrerPolicy="strict-origin-when-cross-origin"
             allowFullScreen
             onLoad={(e) => {
               setIframeLoaded(true);
               const win = e.currentTarget.contentWindow;
-              registerYouTubeListeners(win, viewer.id);
-              applyViewerAudioQuality(win, viewer);
-              postYouTubeCommand(win, 'setPlaybackRate', [1]);
-              if (isActive && !viewer.proxyBlocked) {
-                postYouTubeCommand(win, 'playVideo', []);
-              } else {
-                postYouTubeCommand(win, 'pauseVideo', []);
-              }
+              const syncFrame = () => {
+                registerYouTubeListeners(win, viewer.id);
+                applyViewerAudioQuality(win, viewer);
+                postYouTubeCommand(win, 'setPlaybackRate', [1]);
+                if (isActive && !viewer.proxyBlocked) {
+                  postYouTubeCommand(win, 'playVideo', []);
+                } else {
+                  postYouTubeCommand(win, 'pauseVideo', []);
+                }
+              };
+              syncFrame();
+              setTimeout(syncFrame, 600);
+              setTimeout(syncFrame, 1800);
             }}
           />
         )}
@@ -229,7 +235,7 @@ const LiveIframeCard: React.FC<LiveIframeCardProps> = ({
           alt={title}
           loading="eager"
           className={`absolute inset-0 z-10 w-full h-full object-cover transition-opacity duration-300 pointer-events-none ${
-            keepPoster ? 'opacity-90' : 'opacity-0'
+            !iframeLoaded ? 'opacity-90' : keepPoster ? 'opacity-50' : 'opacity-0'
           }`}
         />
 
@@ -587,10 +593,16 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
 
   useEffect(() => {
     if (!config.isActive || !config.videoId) return;
+    const initialCheck = setTimeout(() => {
+      refreshLiveStats();
+    }, 5000);
     const poll = setInterval(() => {
       refreshLiveStats();
-    }, 60000);
-    return () => clearInterval(poll);
+    }, 30000);
+    return () => {
+      clearTimeout(initialCheck);
+      clearInterval(poll);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.isActive, config.videoId]);
 
@@ -898,6 +910,13 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
             <span>{successMsg}</span>
           </div>
         )}
+
+        <div className="mt-3 p-3 rounded-xl bg-amber-50/90 border border-amber-200 text-amber-900 text-[11px] leading-relaxed flex items-start space-x-2">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <strong className="font-bold">Why YouTube Live viewer count may stay at 0–1:</strong> Web browsers cannot route individual in-page video frames through SOCKS/HTTP proxies—all players in this tab share your single browser IP, and YouTube automatically deduplicates concurrent viewers from the same IP or silent muted embeds. To test with audio, click <strong>All Muted → Audio On</strong> at low volume (5%).
+          </div>
+        </div>
       </div>
 
       {/* 2. Live Broadcast Telemetry & Controls Bar */}
@@ -1094,10 +1113,11 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
             </div>
             <div className="aspect-video bg-black">
               <iframe
-                src={`https://www.youtube-nocookie.com/embed/${config.videoId}?autoplay=1&mute=${expandedViewer.isMuted ? 1 : 0}&playsinline=1&rel=0`}
+                src={`https://www.youtube.com/embed/${config.videoId}?autoplay=1&mute=${expandedViewer.isMuted ? 1 : 0}&playsinline=1&rel=0`}
                 title={`${config.title} Theater`}
                 className="w-full h-full border-0"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                referrerPolicy="strict-origin-when-cross-origin"
                 allowFullScreen
               />
             </div>
