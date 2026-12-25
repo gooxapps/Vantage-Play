@@ -200,12 +200,12 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
     }
 
     onUpdatePlayers(newPlayers);
-    triggerAction(`Auto-assigned all ${count} channel videos across ${count} dedicated player slots in Built-in Player mode!`);
+    triggerAction(`Auto-assigned all ${count} channel videos across ${count} dedicated player slots (watch timers reset to 0)!`);
   };
 
   const handleRemovePlayer = (id: string) => {
     if (players.length <= 1) {
-      alert('You must maintain at least one active player slot.');
+      triggerAction('You must maintain at least one active player slot.');
       return;
     }
     onUpdatePlayers(players.filter(p => p.id !== id));
@@ -224,9 +224,35 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
           durationSeconds: selectedVideo?.durationSeconds || 0,
           currentSeconds: 0,
           currentSessionWatchSeconds: 0,
+          totalWatchSeconds: 0,
+          totalContentSeconds: 0,
+          completedCount: 0,
+          roundsCompleted: 0,
+          sessionStartTime: undefined,
           progressPercent: 0,
           ytSyncVerified: false,
-          ytPlayerState: -1
+          ytPlayerState: -1,
+          stopReason: undefined
+        };
+      }
+      if (field === 'assignedProxy') {
+        const chosenProxy = value as ProxyItem | null;
+        const missingOrOffline = !chosenProxy || chosenProxy.status === 'offline';
+        if (missingOrOffline && settings.requireProxyToPlay !== false && p.status === 'Playing') {
+          return {
+            ...p,
+            assignedProxy: chosenProxy,
+            status: 'Stopped',
+            ytPlayerState: 2,
+            proxyBlocked: true,
+            stopReason: !chosenProxy ? 'No proxy/VPN attached' : 'Attached proxy is offline'
+          };
+        }
+        return {
+          ...p,
+          assignedProxy: chosenProxy,
+          proxyBlocked: false,
+          stopReason: undefined
         };
       }
       return { ...p, [field]: value };
@@ -407,6 +433,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                       cleanVideoId={cleanVid}
                       masterVolume={settings.masterVolume}
                       masterMuted={settings.masterMuted}
+                      preferredQuality={settings.preferredQuality}
                       slotIndex={idx}
                     />
                   </div>
@@ -833,6 +860,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                     cleanVideoId={getCleanYoutubeId(player.assignedVideoId)}
                     masterVolume={settings.masterVolume}
                     masterMuted={settings.masterMuted}
+                    preferredQuality={settings.preferredQuality}
                     slotIndex={idx}
                   />
                 </div>
@@ -1076,6 +1104,8 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
       {activeBuiltInPlayer && (
         <BuiltInPlayerModal 
           player={activeBuiltInPlayer} 
+          preferredQuality={settings.preferredQuality}
+          onUpdateQuality={(q) => onUpdateSettings?.({ preferredQuality: q })}
           onClose={() => setActiveBuiltInPlayer(null)} 
         />
       )}

@@ -44,7 +44,10 @@ export const initialSettings: AppSettings = {
   stopReadingTimeWhenEnded: true,
   masterVolume: 25,
   masterMuted: false,
-  randomizeSpeedOnRotate: false
+  randomizeSpeedOnRotate: false,
+  preferredProxyType: 'ALL',
+  requireProxyToPlay: true,
+  maxPlaybackHours: 12
 };
 
 export const chartBars = [

@@ -1,17 +1,31 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, Monitor, Volume2, VolumeX, FastForward, Shuffle } from 'lucide-react';
-import { Player } from '../types';
-import { pickRandomPlaybackSpeed, postYouTubeCommand, syncAudioAndSpeedToWindow } from '../utils/youtubeControl';
+import { X, Monitor, Volume2, VolumeX, FastForward, Shuffle, SlidersHorizontal } from 'lucide-react';
+import { Player, PreferredQuality } from '../types';
+import {
+  forceQualityWithReloadToWindow,
+  mapPreferredQualityToYt,
+  pickRandomPlaybackSpeed,
+  postYouTubeCommand,
+  syncAudioAndSpeedToWindow
+} from '../utils/youtubeControl';
 
 interface BuiltInPlayerModalProps {
   player: Player | null;
+  preferredQuality?: PreferredQuality;
+  onUpdateQuality?: (q: PreferredQuality) => void;
   onClose: () => void;
 }
 
-export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({ player, onClose }) => {
+export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({
+  player,
+  preferredQuality = '144p (Lowest)',
+  onUpdateQuality,
+  onClose
+}) => {
   const [volume, setVolume] = useState<number>(player?.volume ?? 25);
   const [isMuted, setIsMuted] = useState<boolean>(player?.isMuted ?? false);
   const [playbackRate, setPlaybackRate] = useState<number>(player?.playbackRate ?? 1);
+  const [modalQuality, setModalQuality] = useState<PreferredQuality>(preferredQuality);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
@@ -22,14 +36,20 @@ export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({ player, 
     }
   }, [player]);
 
+  useEffect(() => {
+    setModalQuality(preferredQuality);
+  }, [preferredQuality]);
+
   if (!player) return null;
 
   // Extract clean YouTube video ID (strip 'v_' prefix if present)
   const rawId = player.assignedVideoId || '';
   const cleanId = rawId.startsWith('v_') ? rawId.substring(2) : rawId;
   const youtubeVideoId = cleanId && cleanId.length >= 6 ? cleanId : 'dQw4w9WgXcQ';
+  const ytQ = mapPreferredQualityToYt(modalQuality);
+  const vqParam = ytQ !== 'default' ? `&vq=${ytQ}` : '';
 
-  const embedUrl = `https://www.youtube-nocookie.com/embed/${youtubeVideoId}?autoplay=1&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&mute=${isMuted ? 1 : 0}&rel=0`;
+  const embedUrl = `https://www.youtube-nocookie.com/embed/${youtubeVideoId}?autoplay=1&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}&mute=${isMuted ? 1 : 0}&rel=0${vqParam}`;
 
   const applyVolume = (nextVol: number) => {
     const clamped = Math.max(0, Math.min(100, Math.round(nextVol)));
@@ -53,6 +73,12 @@ export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({ player, 
   const applySpeed = (rate: number) => {
     setPlaybackRate(rate);
     postYouTubeCommand(iframeRef.current?.contentWindow, 'setPlaybackRate', [rate]);
+  };
+
+  const applyQuality = (q: PreferredQuality) => {
+    setModalQuality(q);
+    onUpdateQuality?.(q);
+    forceQualityWithReloadToWindow(iframeRef.current?.contentWindow, youtubeVideoId, q, player.currentSeconds, true);
   };
 
   return (
@@ -95,20 +121,26 @@ export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({ player, 
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowFullScreen
             onLoad={(e) => {
-              syncAudioAndSpeedToWindow(e.currentTarget.contentWindow, {
-                id: player.id,
+              syncAudioAndSpeedToWindow(
+                e.currentTarget.contentWindow,
+                {
+                  id: player.id,
+                  volume,
+                  isMuted,
+                  playbackRate
+                },
                 volume,
                 isMuted,
-                playbackRate
-              });
+                modalQuality
+              );
             }}
           />
         </div>
 
-        {/* Footer info & live audio/speed controls */}
+        {/* Footer info & live audio/speed/quality controls */}
         <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-3 flex-1">
-            <div className="flex items-center space-x-2 bg-white border border-slate-200 rounded-xl px-3 py-1.5 min-w-[190px]">
+            <div className="flex items-center space-x-2 bg-white border border-slate-200 rounded-xl px-3 py-1.5 min-w-[180px]">
               <button
                 onClick={toggleMute}
                 className="text-blue-600 hover:text-blue-800"
@@ -123,7 +155,7 @@ export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({ player, 
                 step={1}
                 value={volume}
                 onChange={(e) => applyVolume(Number(e.target.value))}
-                className="w-24 accent-blue-600 cursor-pointer h-1.5"
+                className="w-20 accent-blue-600 cursor-pointer h-1.5"
               />
               <span className="font-mono font-bold text-slate-700 min-w-[36px]">
                 {isMuted ? 'Mute' : `${volume}%`}
@@ -152,6 +184,21 @@ export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({ player, 
               >
                 <Shuffle className="w-3 h-3" />
               </button>
+            </div>
+
+            <div className="flex items-center space-x-1.5 bg-white border border-slate-200 rounded-xl px-2.5 py-1">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-600" />
+              <select
+                value={modalQuality}
+                onChange={(e) => applyQuality(e.target.value as PreferredQuality)}
+                className="text-[11px] font-bold text-slate-800 bg-transparent focus:outline-none cursor-pointer"
+                title="Force stream resolution"
+              >
+                <option value="144p (Lowest)">144p (Lowest)</option>
+                <option value="360p">360p</option>
+                <option value="720p">720p</option>
+                <option value="Auto">Auto</option>
+              </select>
             </div>
           </div>
           

@@ -235,20 +235,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-2">Preferred Video Quality Note</label>
+            <label className="block text-xs font-bold text-slate-700 mb-2">Preferred Video Stream Quality</label>
             <select
               value={formData.preferredQuality}
               onChange={(e) => handleChange('preferredQuality', e.target.value)}
               className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
-              <option value="144p (Lowest)">144p (Lowest preference - subject to source limits)</option>
+              <option value="144p (Lowest)">144p (Lowest — enforced with ABR cap)</option>
               <option value="360p">360p</option>
               <option value="720p">720p</option>
               <option value="Auto">Auto</option>
             </select>
           </div>
 
-          <div className="flex items-center justify-between pt-6">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-2">Max Continuous Playback Stop Limit</label>
+            <select
+              value={formData.maxPlaybackHours ?? 12}
+              onChange={(e) => handleChange('maxPlaybackHours', Number(e.target.value))}
+              className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+              <option value={12}>Stop Automatically at 12 Hours (Recommended)</option>
+              <option value={6}>Stop Automatically at 6 Hours</option>
+              <option value={24}>Stop Automatically at 24 Hours</option>
+              <option value={0}>No Hour Cap (Until Ended)</option>
+            </select>
+          </div>
+
+          <div className="flex items-center justify-between pt-2">
+            <div>
+              <span className="block text-xs font-bold text-slate-700">Require Proxy / VPN Before Playing</span>
+              <span className="text-[11px] text-slate-400">Automatically blocks playback on slots without an active proxy/VPN</span>
+            </div>
+            <input
+              type="checkbox"
+              checked={formData.requireProxyToPlay !== false}
+              onChange={(e) => handleChange('requireProxyToPlay', e.target.checked)}
+              className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500"
+            />
+          </div>
+
+          <div className="flex items-center justify-between pt-2">
             <div>
               <span className="block text-xs font-bold text-slate-700">Headless Background Tasks</span>
               <span className="text-[11px] text-slate-400">Permitted metadata sync & diagnostics only</span>

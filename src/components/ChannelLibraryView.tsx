@@ -14,7 +14,8 @@ import {
   History,
   RotateCcw,
   Eye,
-  Sparkles
+  Sparkles,
+  Repeat
 } from 'lucide-react';
 import { VideoItem, ConnectedChannel, ChannelViewSnapshot } from '../types';
 import { formatViewDelta } from '../utils/viewTracker';
@@ -32,12 +33,14 @@ interface ReturningAlert {
 interface ChannelLibraryViewProps {
   videos: VideoItem[];
   channels: ConnectedChannel[];
+  playerCount?: number;
   viewSnapshots: Record<string, ChannelViewSnapshot>;
   returningAlert: ReturningAlert | null;
   onDismissReturningAlert: () => void;
   onToggleInclude: (id: string) => void;
   onSelectAll: (include: boolean, targetIds?: string[]) => void;
   onAddChannel: (channelUrl: string, autoAssignBuiltIn?: boolean, autoExpandSlots?: boolean) => Promise<void>;
+  onLoadSingleVideo?: (videoUrl: string, slotCount: number, repeatRounds: number) => Promise<void>;
   onRemoveChannel: (channelId: string) => void;
   onRefreshChannel: (channelId: string) => Promise<void>;
   onResetBaseline: (channelId: string) => void;
@@ -49,12 +52,14 @@ interface ChannelLibraryViewProps {
 export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
   videos,
   channels,
+  playerCount = 5,
   viewSnapshots,
   returningAlert,
   onDismissReturningAlert,
   onToggleInclude,
   onSelectAll,
   onAddChannel,
+  onLoadSingleVideo,
   onRemoveChannel,
   onRefreshChannel,
   onResetBaseline,
@@ -64,6 +69,10 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'library' | 'view_tracker'>('library');
   const [inputUrl, setInputUrl] = useState('');
+  const [singleVideoUrl, setSingleVideoUrl] = useState('');
+  const [singleVideoSlots, setSingleVideoSlots] = useState<number>(playerCount || 5);
+  const [singleVideoRounds, setSingleVideoRounds] = useState<number>(0);
+  const [isLoadingSingle, setIsLoadingSingle] = useState(false);
   const [filterCategory, setFilterCategory] = useState<string>('All');
   const [filterStatus, setFilterStatus] = useState<string>('All');
   const [sortBy, setSortBy] = useState<string>('Newest');
@@ -78,6 +87,23 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
   // Auto-assign options
   const [autoAssignBuiltIn, setAutoAssignBuiltIn] = useState<boolean>(true);
   const [autoExpandSlots, setAutoExpandSlots] = useState<boolean>(true);
+
+  const handleLoadSingle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!singleVideoUrl.trim() || !onLoadSingleVideo) return;
+    setIsLoadingSingle(true);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    try {
+      await onLoadSingleVideo(singleVideoUrl.trim(), singleVideoSlots, singleVideoRounds);
+      setSuccessMessage(`Single video loaded onto ${singleVideoSlots} player slot(s) (${singleVideoRounds === 0 ? 'Endless Loop' : `${singleVideoRounds} repeats`}). Watch timers reset to 0.`);
+      setSingleVideoUrl('');
+    } catch (err: any) {
+      setErrorMessage(err.message || 'Failed to load single YouTube video link.');
+    } finally {
+      setIsLoadingSingle(false);
+    }
+  };
 
   const handleConnectChannel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -303,6 +329,71 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
             )}
           </div>
         </form>
+
+        {/* Load Single Video Link Across Multiple Players (Loop Multiple Times) */}
+        {onLoadSingleVideo && (
+          <form onSubmit={handleLoadSingle} className="pt-4 border-t border-slate-200/80 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center space-x-2">
+                <Repeat className="w-4 h-4 text-purple-600" />
+                <h4 className="text-xs font-extrabold text-slate-900">
+                  Load Single Video Link Across Multiple Players (Play Multiple Times)
+                </h4>
+              </div>
+              <span className="text-[11px] text-slate-500">Resets watch time to 0 and loops cleanly across all selected slots</span>
+            </div>
+
+            <div className="flex flex-col lg:flex-row gap-2.5">
+              <input
+                type="text"
+                placeholder="Paste 1 YouTube video link or ID (e.g. https://youtu.be/... or watch?v=...)"
+                value={singleVideoUrl}
+                onChange={(e) => setSingleVideoUrl(e.target.value)}
+                disabled={isLoadingSingle}
+                className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-purple-500 disabled:opacity-50"
+              />
+
+              <select
+                value={singleVideoSlots}
+                onChange={(e) => setSingleVideoSlots(Number(e.target.value))}
+                className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-purple-500"
+                title="How many players should load this video simultaneously"
+              >
+                <option value={1}>1 Player Slot</option>
+                <option value={3}>3 Player Slots</option>
+                <option value={5}>5 Player Slots</option>
+                <option value={8}>8 Player Slots</option>
+                <option value={10}>10 Player Slots</option>
+                <option value={15}>15 Player Slots</option>
+                <option value={25}>25 Player Slots</option>
+                <option value={50}>50 Player Slots</option>
+              </select>
+
+              <select
+                value={singleVideoRounds}
+                onChange={(e) => setSingleVideoRounds(Number(e.target.value))}
+                className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-purple-500"
+                title="How many times each player repeats the video"
+              >
+                <option value={0}>Endless Loop</option>
+                <option value={5}>Repeat 5x</option>
+                <option value={10}>Repeat 10x</option>
+                <option value={25}>Repeat 25x</option>
+                <option value={50}>Repeat 50x</option>
+                <option value={100}>Repeat 100x</option>
+              </select>
+
+              <button
+                type="submit"
+                disabled={isLoadingSingle || !singleVideoUrl.trim()}
+                className="bg-purple-600 hover:bg-purple-700 disabled:bg-slate-300 text-white font-bold px-5 py-2 rounded-xl text-xs flex items-center justify-center space-x-1.5 shadow-xs transition-all whitespace-nowrap"
+              >
+                {isLoadingSingle ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Repeat className="w-3.5 h-3.5" />}
+                <span>{isLoadingSingle ? 'Loading Video...' : 'Load Video Across Players'}</span>
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* Returning Channel Recognized Banner */}
         {returningAlert && returningAlertDelta && (

@@ -20,11 +20,14 @@ import {
   FastForward,
   RotateCw,
   Shuffle,
-  Activity
+  Activity,
+  ShieldAlert,
+  RotateCcw
 } from 'lucide-react';
 import { Player, RecentEvent, AppSettings, VideoItem, ProxyItem } from '../types';
 import { BuiltInPlayerModal } from './BuiltInPlayerModal';
 import { YouTubeSlotFrame } from './YouTubeSlotFrame';
+import { formatYtQualityBadge, mapPreferredQualityToYt } from '../utils/youtubeControl';
 
 interface OverviewDashboardProps {
   players: Player[];
@@ -41,6 +44,7 @@ interface OverviewDashboardProps {
   onRotateAll?: () => void;
   onRotatePlayer?: (playerId: string) => void;
   onResetRounds?: () => void;
+  onResetWatchTimers?: () => void;
   onMasterVolumeChange?: (volume: number) => void;
   onMasterMuteToggle?: () => void;
   onPlayerVolumeChange?: (playerId: string, volume: number) => void;
@@ -66,6 +70,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   onRotateAll,
   onRotatePlayer,
   onResetRounds,
+  onResetWatchTimers,
   onMasterVolumeChange,
   onMasterMuteToggle,
   onPlayerVolumeChange,
@@ -172,7 +177,17 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center space-x-3">
+          <div className="flex items-center space-x-2.5">
+            {onResetWatchTimers && (
+              <button
+                onClick={onResetWatchTimers}
+                className="bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 font-semibold px-3 py-1.5 rounded-xl text-xs flex items-center space-x-1.5 transition-colors"
+                title="Reset Recorded Watch Time & Playback Time to 0 now (also auto-resets every 24h and on new video/channel)"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+                <span>Reset Timers</span>
+              </button>
+            )}
             <div className="relative">
               <select
                 value={selectedTimeframe}
@@ -180,7 +195,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 aria-label="Playback overview timeframe"
                 className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 appearance-none pr-8 focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
-                <option value="Today">Today</option>
+                <option value="Today">Today (24h Auto-Reset)</option>
                 <option value="This Week">This Week</option>
                 <option value="This Month">This Month</option>
               </select>
@@ -219,10 +234,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               </h3>
               <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
                 {verifiedPlayingCount > 0
-                  ? `${verifiedPlayingCount} live YouTube stream(s) verified`
-                  : currentlyPlayingCount > 0 && settings.playbackMode === 'Built-in Dashboard Player'
-                  ? 'Awaiting YouTube stream start...'
-                  : 'Exact active playback time logged'}
+                  ? `${verifiedPlayingCount} live stream(s) · 24h auto-reset`
+                  : 'Resets every 24h & on new load'}
               </p>
             </div>
             <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
@@ -237,7 +250,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 {totalPlaybackFormatted}
               </h3>
               <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-                Avg {avgPlaybackRate}x · exact video time played
+                Avg {avgPlaybackRate}x · {settings.maxPlaybackHours ?? 12}h max auto-stop
               </p>
             </div>
             <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
@@ -764,6 +777,24 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             </div>
           </div>
 
+          {/* Proxy/VPN Guard Warning Banner if any player lacks a proxy */}
+          {players.some(p => p.proxyBlocked) && (
+            <div className="mx-5 mt-4 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center space-x-2 text-amber-900">
+                <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  <strong>Proxy/VPN Guard Active:</strong> {players.filter(p => p.proxyBlocked).length} player slot(s) were paused because no active proxy/VPN is attached.
+                </span>
+              </div>
+              <button
+                onClick={() => onNavigateTab('proxies')}
+                className="bg-amber-600 hover:bg-amber-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs transition-colors"
+              >
+                Attach Proxies →
+              </button>
+            </div>
+          )}
+
           {/* VIEW MODE 1: VISIBLE LIVE VIDEO PLAYERS WALL (NO HIDING!) */}
           {viewMode === 'live_monitors' ? (
             <div className="p-5">
@@ -776,6 +807,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   {players.map((player, idx) => {
                     const cleanVid = getCleanYoutubeId(player.assignedVideoId);
                     const isPlaying = player.status === 'Playing';
+                    const targetQualityBadge = formatYtQualityBadge(mapPreferredQualityToYt(settings.preferredQuality));
 
                     return (
                       <div 
@@ -783,27 +815,36 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                         className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-md flex flex-col justify-between"
                       >
                         {/* Player Header bar */}
-                        <div className="px-3.5 py-2.5 bg-slate-950 flex items-center justify-between text-xs border-b border-slate-800/80">
-                          <div className="flex items-center space-x-2">
-                            <span className="font-extrabold text-cyan-400">{player.name}</span>
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center space-x-1 ${
+                        <div className="px-3.5 py-2.5 bg-slate-950 flex items-center justify-between text-xs border-b border-slate-800/80 gap-2">
+                          <div className="flex items-center space-x-2 min-w-0">
+                            <span className="font-extrabold text-cyan-400 shrink-0">{player.name}</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex items-center space-x-1 shrink-0 ${
                               isPlaying 
                                 ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' 
+                                : player.status === 'Error'
+                                ? 'bg-red-950 text-red-300 border border-red-800'
                                 : player.status === 'Waiting'
                                 ? 'bg-blue-950 text-blue-300 border border-blue-800'
                                 : 'bg-rose-950 text-rose-300 border border-rose-800'
                             }`}>
                               {isPlaying && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />}
-                              <span>{player.status}</span>
+                              <span>{player.proxyBlocked ? 'No Proxy/VPN' : player.status}</span>
+                            </span>
+                            <span className="text-[10px] font-mono bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded shrink-0">
+                              {player.actualQuality || targetQualityBadge}
                             </span>
                           </div>
 
                           {player.assignedProxy ? (
-                            <span className="text-[10px] text-cyan-300 font-mono bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-800/40 truncate max-w-[175px]">
+                            <span className={`text-[10px] font-mono px-2 py-0.5 rounded border truncate max-w-[165px] ${
+                              player.assignedProxy.status === 'offline'
+                                ? 'bg-rose-950/80 text-rose-300 border-rose-800/40'
+                                : 'bg-cyan-950/80 text-cyan-300 border-cyan-800/40'
+                            }`}>
                               [{player.assignedProxy.type || 'HTTP'}] {player.assignedProxy.host}:{player.assignedProxy.port}
                             </span>
                           ) : (
-                            <span className="text-[10px] text-slate-500 font-mono">Direct Connection</span>
+                            <span className="text-[10px] text-amber-400 font-semibold">No Proxy/VPN</span>
                           )}
                         </div>
 
@@ -816,6 +857,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             cleanVideoId={cleanVid}
                             masterVolume={settings.masterVolume}
                             masterMuted={settings.masterMuted}
+                            preferredQuality={settings.preferredQuality}
                             slotIndex={idx}
                           />
                         </div>
@@ -839,14 +881,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                               )}
                             </span>
                           </div>
-                          <div className="flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
-                            <span>
-                              {isPlaying && settings.playbackMode === 'Built-in Dashboard Player' && player.ytPlayerState !== 1
+                          <div className="flex items-center justify-between text-[10px] text-slate-400 tabular-nums gap-2">
+                            <span className="truncate">
+                              {player.stopReason
+                                ? player.stopReason
+                                : isPlaying && settings.playbackMode === 'Built-in Dashboard Player' && player.ytPlayerState !== 1
                                 ? 'Buffering / waiting for YouTube playback...'
                                 : `Recorded: ${formatWatchTime(player.totalWatchSeconds ?? 0)}`}
                             </span>
                             {isPlaying && player.ytPlayerState === 1 && (
-                              <span className="text-emerald-400 font-semibold">Live verified</span>
+                              <span className="text-emerald-400 font-semibold shrink-0">Live verified</span>
                             )}
                           </div>
 
@@ -1198,6 +1242,22 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     <div className="w-9 h-5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-cyan-600"></div>
                   </label>
                 </div>
+
+                <div className="flex items-center justify-between pt-0.5">
+                  <div>
+                    <span className="text-xs font-semibold text-slate-600 block">Require Proxy / VPN</span>
+                    <span className="text-[10px] text-slate-400">Blocks play when no proxy/VPN attached</span>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input 
+                      type="checkbox" 
+                      checked={settings.requireProxyToPlay !== false} 
+                      onChange={(e) => onUpdateSettings({ requireProxyToPlay: e.target.checked })}
+                      className="sr-only peer" 
+                    />
+                    <div className="w-9 h-5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-600"></div>
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -1335,6 +1395,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       {activeModalPlayer && (
         <BuiltInPlayerModal 
           player={activeModalPlayer} 
+          preferredQuality={settings.preferredQuality}
+          onUpdateQuality={(q) => handleSettingChange('preferredQuality', q)}
           onClose={() => setActiveModalPlayer(null)} 
         />
       )}

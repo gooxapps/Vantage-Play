@@ -563,6 +563,144 @@ export function createApiApp() {
     }
   });
 
+  const extractYouTubeVideoId = (rawInput: string): string => {
+    const trimmed = (rawInput || '').trim();
+    if (!trimmed) return '';
+    if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+
+    try {
+      const normalizedUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const u = new URL(normalizedUrl);
+      const host = u.hostname.toLowerCase();
+      if (host.includes('youtu.be')) {
+        const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+        if (seg && /^[a-zA-Z0-9_-]{11}$/.test(seg)) return seg;
+      }
+      if (host.includes('youtube.com') || host.includes('youtube-nocookie.com')) {
+        const vParam = u.searchParams.get('v');
+        if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+        const parts = u.pathname.split('/').filter(Boolean);
+        const typeIdx = parts.findIndex(p => ['shorts', 'live', 'embed', 'v'].includes(p.toLowerCase()));
+        if (typeIdx !== -1 && parts[typeIdx + 1] && /^[a-zA-Z0-9_-]{11}$/.test(parts[typeIdx + 1])) {
+          return parts[typeIdx + 1];
+        }
+      }
+    } catch {
+      // Fallback regex extraction below
+    }
+
+    const regexMatch = trimmed.match(/(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([a-zA-Z0-9_-]{11})/);
+    return regexMatch?.[1] || '';
+  };
+
+  app.get('/api/youtube/video', async (req, res) => {
+    const rawUrl = ((req.query.url as string) || (req.query.v as string) || (req.query.q as string) || '').trim();
+    const videoId = extractYouTubeVideoId(rawUrl);
+
+    if (!videoId) {
+      return res.status(400).json({ error: 'Invalid YouTube video link or ID. Paste a full YouTube video URL or 11-character video ID.' });
+    }
+
+    const activeKey = resolveYoutubeApiKey(req);
+
+    try {
+      if (activeKey) {
+        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,status,statistics&id=${encodeURIComponent(videoId)}&key=${activeKey}`;
+        const vResponse = await fetch(detailsUrl);
+        const vData = await vResponse.json();
+
+        if (!vResponse.ok) {
+          return res.status(vResponse.status).json({ error: vData.error?.message || 'Failed to fetch video from YouTube API.' });
+        }
+
+        const v = vData.items?.[0];
+        if (!v) {
+          return res.status(404).json({ error: `YouTube video "${videoId}" was not found or is private.` });
+        }
+
+        const durationIso = v.contentDetails?.duration || 'PT0S';
+        const match = durationIso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+        const hours = parseInt(match?.[1] || '0', 10);
+        const minutes = parseInt(match?.[2] || '0', 10);
+        const seconds = parseInt(match?.[3] || '0', 10);
+        const totalSecs = hours * 3600 + minutes * 60 + seconds;
+        const formattedDuration = [
+          hours > 0 ? String(hours).padStart(2, '0') : null,
+          String(minutes).padStart(2, '0'),
+          String(seconds).padStart(2, '0')
+        ].filter(Boolean).join(':');
+
+        const isShort = totalSecs > 0 && totalSecs <= 60;
+        const isLive = v.snippet?.liveBroadcastContent === 'live' || v.snippet?.liveBroadcastContent === 'closed';
+        const category = isShort ? 'Short' : isLive ? 'Livestream Recording' : 'Video';
+        const embedAllowed = v.status?.embeddable !== false;
+        const availability =
+          !embedAllowed
+            ? 'Embed Disabled'
+            : v.status?.uploadStatus === 'processed'
+            ? 'Available'
+            : 'Unavailable';
+
+        return res.json({
+          video: {
+            id: `v_${v.id}`,
+            title: v.snippet?.title || `YouTube Video (${videoId})`,
+            videoId: v.id,
+            duration: formattedDuration.length === 5 ? `00:${formattedDuration}` : formattedDuration || '00:00',
+            durationSeconds: totalSecs,
+            publicationDate: v.snippet?.publishedAt ? v.snippet.publishedAt.split('T')[0] : new Date().toISOString().split('T')[0],
+            category,
+            availability,
+            included: true,
+            channelName: v.snippet?.channelTitle || 'Single Video Import',
+            channelId: v.snippet?.channelId || undefined,
+            viewCount: v.statistics?.viewCount ? Number(v.statistics.viewCount) : 0
+          }
+        });
+      }
+
+      // Fallback via YouTube oEmbed when API key isn't configured
+      const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`);
+      if (oembedRes.ok) {
+        const meta = await oembedRes.json();
+        return res.json({
+          video: {
+            id: `v_${videoId}`,
+            title: meta.title || `YouTube Video (${videoId})`,
+            videoId,
+            duration: '--:--',
+            durationSeconds: 0,
+            publicationDate: new Date().toISOString().split('T')[0],
+            category: rawUrl.includes('/shorts/') ? 'Short' : 'Video',
+            availability: 'Available',
+            included: true,
+            channelName: meta.author_name || 'Single Video Import',
+            viewCount: 0
+          }
+        });
+      }
+
+      return res.json({
+        video: {
+          id: `v_${videoId}`,
+          title: `YouTube Video (${videoId})`,
+          videoId,
+          duration: '--:--',
+          durationSeconds: 0,
+          publicationDate: new Date().toISOString().split('T')[0],
+          category: rawUrl.includes('/shorts/') ? 'Short' : 'Video',
+          availability: 'Available',
+          included: true,
+          channelName: 'Single Video Import',
+          viewCount: 0
+        }
+      });
+    } catch (err: any) {
+      console.error('YouTube single video lookup error:', err);
+      res.status(500).json({ error: err.message || 'Failed to resolve YouTube video link.' });
+    }
+  });
+
   app.post('/api/proxy/check', async (req, res) => {
     const { host, port, username, password } = req.body || {};
     if (!host || !port) {

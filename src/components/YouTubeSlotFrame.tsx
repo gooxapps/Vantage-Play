@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Play, Loader2, Tv } from 'lucide-react';
-import { Player } from '../types';
+import { Play, Loader2, Tv, ShieldAlert, AlertTriangle } from 'lucide-react';
+import { Player, PreferredQuality } from '../types';
 import {
+  forceQualityWithReloadToWindow,
+  mapPreferredQualityToYt,
   postYouTubeCommand,
   registerYouTubeListeners,
-  syncAudioAndSpeedToWindow
+  syncAudioAndSpeedToWindow,
+  syncQualityToWindow
 } from '../utils/youtubeControl';
 
 interface YouTubeSlotFrameProps {
@@ -13,6 +16,7 @@ interface YouTubeSlotFrameProps {
   cleanVideoId: string;
   masterVolume: number;
   masterMuted: boolean;
+  preferredQuality?: PreferredQuality;
   slotIndex?: number;
   className?: string;
 }
@@ -23,10 +27,13 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
   cleanVideoId,
   masterVolume,
   masterMuted,
+  preferredQuality = '144p (Lowest)',
   slotIndex = 0,
   className = 'w-full h-full border-0'
 }) => {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const lastQualityRef = useRef<PreferredQuality>(preferredQuality);
+  const lastRoundRef = useRef<number>(player.roundsCompleted || 0);
   const isPlaying = player.status === 'Playing';
   const hasVideo = Boolean(player.assignedVideoId && cleanVideoId);
 
@@ -39,6 +46,7 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
   useEffect(() => {
     setIframeLoaded(false);
     setShowTapToStart(false);
+    lastRoundRef.current = player.roundsCompleted || 0;
     if (initialDelayMs === 0) {
       setMountIframe(true);
       return;
@@ -46,7 +54,34 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
     setMountIframe(false);
     const timer = setTimeout(() => setMountIframe(true), initialDelayMs);
     return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player.id, cleanVideoId, initialDelayMs]);
+
+  // Flush buffered high-res chunks when quality preference changes live
+  useEffect(() => {
+    if (lastQualityRef.current === preferredQuality) return;
+    lastQualityRef.current = preferredQuality;
+    const win = iframeRef.current?.contentWindow;
+    if (win && iframeLoaded && cleanVideoId) {
+      forceQualityWithReloadToWindow(win, cleanVideoId, preferredQuality, player.currentSeconds, isPlaying);
+    }
+  }, [preferredQuality, iframeLoaded, cleanVideoId, isPlaying, player.currentSeconds]);
+
+  // Replay cleanly from 0:00 when looping the exact same single video across multiple rounds
+  useEffect(() => {
+    const currentRound = player.roundsCompleted || 0;
+    if (currentRound > lastRoundRef.current) {
+      lastRoundRef.current = currentRound;
+      const win = iframeRef.current?.contentWindow;
+      if (win && iframeLoaded && isPlaying && cleanVideoId) {
+        syncQualityToWindow(win, preferredQuality);
+        postYouTubeCommand(win, 'seekTo', [0, true]);
+        postYouTubeCommand(win, 'playVideo', []);
+      }
+    } else {
+      lastRoundRef.current = currentRound;
+    }
+  }, [player.roundsCompleted, iframeLoaded, isPlaying, cleanVideoId, preferredQuality]);
 
   // If browser autoplay holds a slot at unstarted (-1) or cued (5) after iframe loads, expose quick 1-tap start
   useEffect(() => {
@@ -64,10 +99,12 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
 
   // Freeze initial src parameters per video mount so pausing/muting never destroys or resets the stream
   const stableSrc = useMemo(() => {
-    const initialAutoplay = isPlaying ? 1 : 0;
+    const initialAutoplay = isPlaying && !player.proxyBlocked ? 1 : 0;
     const initialMuted = (player.isMuted ?? masterMuted) ? 1 : 0;
     const origin = typeof window !== 'undefined' ? encodeURIComponent(window.location.origin) : '';
-    return `https://www.youtube-nocookie.com/embed/${cleanVideoId}?autoplay=${initialAutoplay}&enablejsapi=1&origin=${origin}&mute=${initialMuted}&playsinline=1&iv_load_policy=3&modestbranding=1&rel=0`;
+    const ytQ = mapPreferredQualityToYt(preferredQuality);
+    const vqParam = ytQ !== 'default' ? `&vq=${ytQ}` : '';
+    return `https://www.youtube-nocookie.com/embed/${cleanVideoId}?autoplay=${initialAutoplay}&enablejsapi=1&origin=${origin}&mute=${initialMuted}&playsinline=1&iv_load_policy=3&modestbranding=1&rel=0${vqParam}`;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player.id, cleanVideoId]);
 
@@ -76,7 +113,7 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
       <div className="w-full h-full bg-slate-950 flex flex-col items-center justify-center text-center px-4">
         <Tv className="w-7 h-7 text-slate-600 mb-2" />
         <p className="text-xs font-semibold text-slate-300">{player.name} — No Video Assigned</p>
-        <p className="text-[10px] text-slate-500 mt-0.5">Select videos in Channel Library and push to players.</p>
+        <p className="text-[10px] text-slate-500 mt-0.5">Select videos or paste a video link in Channel Library.</p>
       </div>
     );
   }
@@ -89,7 +126,7 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
   const handleManualStart = () => {
     const win = iframeRef.current?.contentWindow;
     registerYouTubeListeners(win, player.id);
-    syncAudioAndSpeedToWindow(win, player, masterVolume, masterMuted);
+    syncAudioAndSpeedToWindow(win, player, masterVolume, masterMuted, preferredQuality);
     postYouTubeCommand(win, 'playVideo', []);
     setShowTapToStart(false);
   };
@@ -110,9 +147,11 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
             setIframeLoaded(true);
             const win = e.currentTarget.contentWindow;
             registerYouTubeListeners(win, player.id);
-            syncAudioAndSpeedToWindow(win, player, masterVolume, masterMuted);
-            if (player.status === 'Playing') {
+            syncAudioAndSpeedToWindow(win, player, masterVolume, masterMuted, preferredQuality);
+            if (player.status === 'Playing' && !player.proxyBlocked) {
               postYouTubeCommand(win, 'playVideo', []);
+            } else if (player.proxyBlocked) {
+              postYouTubeCommand(win, 'pauseVideo', []);
             }
           }}
         />
@@ -128,8 +167,30 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
         }`}
       />
 
+      {/* Proxy/VPN Guard Blocked Overlay */}
+      {player.proxyBlocked && (
+        <div className="absolute inset-0 z-30 bg-slate-950/85 backdrop-blur-2xs flex flex-col items-center justify-center text-center px-4">
+          <ShieldAlert className="w-7 h-7 text-amber-400 mb-1.5" />
+          <p className="text-xs font-extrabold text-amber-300">No Proxy / VPN Attached</p>
+          <p className="text-[10px] text-slate-300 mt-0.5 max-w-[230px]">
+            {player.stopReason || 'Playback blocked until an active proxy/VPN is assigned to this slot.'}
+          </p>
+        </div>
+      )}
+
+      {/* Playback Error Overlay */}
+      {!player.proxyBlocked && player.status === 'Error' && (
+        <div className="absolute inset-0 z-30 bg-rose-950/85 backdrop-blur-2xs flex flex-col items-center justify-center text-center px-4">
+          <AlertTriangle className="w-7 h-7 text-rose-400 mb-1.5" />
+          <p className="text-xs font-extrabold text-rose-200">Playback Failed — Stopped</p>
+          <p className="text-[10px] text-rose-300 mt-0.5 max-w-[230px]">
+            {player.stopReason || 'This video encountered a playback error.'}
+          </p>
+        </div>
+      )}
+
       {/* Non-blocking status pill while stream connects/buffers so video content is clearly visible */}
-      {showPosterOverlay && (
+      {!player.proxyBlocked && player.status !== 'Error' && showPosterOverlay && (
         <div className="absolute inset-x-0 bottom-0 z-20 p-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center justify-between gap-2 pointer-events-none">
           <div className="flex items-center space-x-1.5 min-w-0">
             <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />

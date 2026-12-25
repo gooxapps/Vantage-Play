@@ -54,6 +54,9 @@ export interface Player {
   isMuted?: boolean;
   playbackRate?: number; // 0.5, 1, 1.25, 1.5, 2
   assignedProxy?: ProxyItem | null;
+  actualQuality?: string;
+  stopReason?: string;
+  proxyBlocked?: boolean;
 }
 
 export interface ConnectedChannel {
@@ -134,6 +137,7 @@ export interface WatchTimeMetrics {
 
 export interface PlaybackHistoryRecord {
   id: string;
+  dateKey?: string;
   playerName: string;
   videoId?: string;
   videoTitle: string;
@@ -162,4 +166,6 @@ export interface AppSettings {
   masterMuted: boolean;
   randomizeSpeedOnRotate?: boolean;
   preferredProxyType?: ProxyType | 'ALL';
+  requireProxyToPlay?: boolean;
+  maxPlaybackHours?: number;
 }

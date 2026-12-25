@@ -17,7 +17,10 @@ import {
   syncPlayerAudioAndSpeed,
   sendCommandToPlayerIframes,
   postYouTubeCommand,
-  registerYouTubeListeners
+  registerYouTubeListeners,
+  syncQualityToWindow,
+  forceQualityWithReloadToWindow,
+  formatYtQualityBadge
 } from './utils/youtubeControl';
 import {
   loadViewSnapshots,
@@ -49,8 +52,43 @@ const STORAGE_KEYS = {
   proxies: 'vantage_proxies_v1',
   queues: 'vantage_queues_v1',
   settings: 'vantage_settings_v1',
-  history: 'vantage_history_v1'
+  history: 'vantage_history_v1',
+  watchDay: 'vantage_watch_day_v1'
 };
+
+function getLocalDayKey(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function resetPlayerWatchFields(p: Player): Player {
+  return {
+    ...p,
+    currentSeconds: 0,
+    progressPercent: 0,
+    totalWatchSeconds: 0,
+    totalContentSeconds: 0,
+    currentSessionWatchSeconds: 0,
+    completedCount: 0,
+    failedCount: 0,
+    skippedCount: 0,
+    roundsCompleted: 0,
+    sessionStartTime: undefined,
+    ytSyncVerified: false,
+    ytPlayerState: -1
+  };
+}
+
+function hasActiveProxyOrVpn(p: Player): boolean {
+  return Boolean(
+    p.assignedProxy &&
+    p.assignedProxy.host &&
+    p.assignedProxy.port &&
+    p.assignedProxy.status !== 'offline'
+  );
+}
 
 function safeReadStorage<T>(key: string, fallback: T): T {
   try {
@@ -89,17 +127,26 @@ export default function App() {
     });
   });
 
-  // Hydrate players from localStorage cleanly (never auto-play on boot)
+  const todayDayKey = getLocalDayKey();
+  const savedWatchDay = safeReadStorage<string | null>(STORAGE_KEYS.watchDay, null);
+  const isNewDayOnBoot = savedWatchDay !== todayDayKey;
+  const watchDayRef = useRef<string>(todayDayKey);
+
+  // Hydrate players from localStorage cleanly; reset stale hours immediately if 24h day changed
   const [players, setPlayers] = useState<Player[]>(() => {
     const saved = safeReadStorage<Player[] | null>(STORAGE_KEYS.players, null);
     if (Array.isArray(saved) && saved.length > 0) {
-      return saved.map(p => ({
-        ...p,
-        status: p.status === 'Playing' ? 'Paused' : p.status,
-        ytSyncVerified: false,
-        ytPlayerState: -1,
-        currentSessionWatchSeconds: 0
-      }));
+      return saved.map(p => {
+        const base: Player = {
+          ...p,
+          status: p.status === 'Playing' ? 'Paused' : p.status,
+          ytSyncVerified: false,
+          ytPlayerState: -1,
+          currentSessionWatchSeconds: 0,
+          proxyBlocked: false
+        };
+        return isNewDayOnBoot ? resetPlayerWatchFields(base) : base;
+      });
     }
     return [
       {
@@ -118,6 +165,8 @@ export default function App() {
         failedCount: 0,
         skippedCount: 0,
         roundsCompleted: 0,
+        totalWatchSeconds: 0,
+        totalContentSeconds: 0,
         volume: 25,
         isMuted: false,
         playbackRate: 1,
@@ -139,6 +188,8 @@ export default function App() {
         failedCount: 0,
         skippedCount: 0,
         roundsCompleted: 0,
+        totalWatchSeconds: 0,
+        totalContentSeconds: 0,
         volume: 25,
         isMuted: false,
         playbackRate: 1,
@@ -160,6 +211,8 @@ export default function App() {
         failedCount: 0,
         skippedCount: 0,
         roundsCompleted: 0,
+        totalWatchSeconds: 0,
+        totalContentSeconds: 0,
         volume: 25,
         isMuted: false,
         playbackRate: 1,
@@ -181,6 +234,8 @@ export default function App() {
         failedCount: 0,
         skippedCount: 0,
         roundsCompleted: 0,
+        totalWatchSeconds: 0,
+        totalContentSeconds: 0,
         volume: 25,
         isMuted: false,
         playbackRate: 1,
@@ -202,6 +257,8 @@ export default function App() {
         failedCount: 0,
         skippedCount: 0,
         roundsCompleted: 0,
+        totalWatchSeconds: 0,
+        totalContentSeconds: 0,
         volume: 25,
         isMuted: false,
         playbackRate: 1,
@@ -213,12 +270,23 @@ export default function App() {
   const [videos, setVideos] = useState<VideoItem[]>(() => safeReadStorage<VideoItem[]>(STORAGE_KEYS.videos, []));
   const [channels, setChannels] = useState<ConnectedChannel[]>(() => safeReadStorage<ConnectedChannel[]>(STORAGE_KEYS.channels, []));
   const [playerQueues, setPlayerQueues] = useState<Record<string, string[]>>(() => safeReadStorage<Record<string, string[]>>(STORAGE_KEYS.queues, {}));
-  const [events, setEvents] = useState<RecentEvent[]>([]);
+  const [events, setEvents] = useState<RecentEvent[]>(() => {
+    if (!isNewDayOnBoot) return [];
+    return [{
+      id: nextUid('e_day'),
+      type: 'assigned',
+      message: `Daily 24-hour reset (${todayDayKey}): Watch Time and Playback Time reset to 0.`,
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    }];
+  });
   const [history, setHistory] = useState<PlaybackHistoryRecord[]>(() => {
+    if (isNewDayOnBoot) return [];
     const saved = safeReadStorage<PlaybackHistoryRecord[]>(STORAGE_KEYS.history, []);
     const seen = new Set<string>();
     return saved.filter(item => {
       if (!item?.id || seen.has(item.id)) return false;
+      if (item.dateKey && item.dateKey !== todayDayKey) return false;
       seen.add(item.id);
       return true;
     });
@@ -235,12 +303,74 @@ export default function App() {
     masterMuted: false,
     randomizeSpeedOnRotate: false,
     preferredProxyType: 'ALL',
+    requireProxyToPlay: true,
+    maxPlaybackHours: 12,
     ...safeReadStorage<Partial<AppSettings>>(STORAGE_KEYS.settings, {})
   }));
 
   useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.watchDay, JSON.stringify(todayDayKey)); } catch {}
+  }, [todayDayKey]);
+
+  useEffect(() => {
     try { localStorage.setItem(STORAGE_KEYS.proxies, JSON.stringify(proxies)); } catch {}
   }, [proxies]);
+
+  // Keep player assignedProxy references in sync whenever proxies are removed or go offline
+  useEffect(() => {
+    const validById = new Map(proxies.map(pr => [pr.id, pr]));
+    setPlayers(prev => {
+      let changed = false;
+      const next = prev.map(p => {
+        if (!p.assignedProxy) {
+          if (settings.requireProxyToPlay !== false && p.status === 'Playing') {
+            changed = true;
+            sendCommandToPlayerIframes(p.id, 'pauseVideo');
+            return {
+              ...p,
+              status: 'Stopped' as const,
+              ytPlayerState: 2,
+              proxyBlocked: true,
+              stopReason: 'No proxy/VPN attached'
+            };
+          }
+          return p;
+        }
+        const liveProxy = validById.get(p.assignedProxy.id);
+        if (!liveProxy) {
+          changed = true;
+          const shouldStop = settings.requireProxyToPlay !== false && p.status === 'Playing';
+          if (shouldStop) sendCommandToPlayerIframes(p.id, 'pauseVideo');
+          return {
+            ...p,
+            assignedProxy: null,
+            status: shouldStop ? ('Stopped' as const) : p.status,
+            ytPlayerState: shouldStop ? 2 : p.ytPlayerState,
+            proxyBlocked: shouldStop ? true : p.proxyBlocked,
+            stopReason: shouldStop ? 'Assigned proxy was removed' : p.stopReason
+          };
+        }
+        if (liveProxy.status === 'offline' && settings.requireProxyToPlay !== false && p.status === 'Playing') {
+          changed = true;
+          sendCommandToPlayerIframes(p.id, 'pauseVideo');
+          return {
+            ...p,
+            assignedProxy: liveProxy,
+            status: 'Stopped' as const,
+            ytPlayerState: 2,
+            proxyBlocked: true,
+            stopReason: 'Assigned proxy is offline'
+          };
+        }
+        if (liveProxy !== p.assignedProxy) {
+          changed = true;
+          return { ...p, assignedProxy: liveProxy };
+        }
+        return p;
+      });
+      return changed ? next : prev;
+    });
+  }, [proxies, settings.requireProxyToPlay]);
 
   useEffect(() => {
     try { localStorage.setItem(STORAGE_KEYS.channels, JSON.stringify(channels)); } catch {}
@@ -391,7 +521,7 @@ export default function App() {
     return `${s}s`;
   };
 
-  // Auto-Rotation Engine: Rotates a player to their next video in sequence
+  // Auto-Rotation Engine: Rotates a player to their next video (or replays single video) in sequence
   const handleRotatePlayerToNext = (playerId: string, forceManual = false) => {
     const nowMs = Date.now();
     if (!forceManual && rotatingLockRef.current[playerId] && nowMs - rotatingLockRef.current[playerId] < 1500) {
@@ -403,12 +533,25 @@ export default function App() {
       const p = prevPlayers.find(item => item.id === playerId);
       if (!p) return prevPlayers;
 
+      // Proxy / VPN guard before rotating or starting next play
+      if (settingsRef.current.requireProxyToPlay !== false && !hasActiveProxyOrVpn(p)) {
+        sendCommandToPlayerIframes(p.id, 'pauseVideo');
+        return prevPlayers.map(item => item.id === playerId ? {
+          ...item,
+          status: 'Stopped',
+          ytPlayerState: 2,
+          proxyBlocked: true,
+          stopReason: !p.assignedProxy ? 'No proxy/VPN attached' : 'Attached proxy is offline'
+        } : item);
+      }
+
       const sessionWatchSec = Math.round(p.currentSessionWatchSeconds ?? 0);
       const endTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
       if (p.assignedVideoId && sessionWatchSec > 0) {
         const histItem: PlaybackHistoryRecord = {
           id: nextUid(`h_${p.id}`),
+          dateKey: getLocalDayKey(),
           playerName: p.name,
           videoId: p.assignedVideoId,
           videoTitle: p.assignedVideoTitle || 'Video',
@@ -470,14 +613,23 @@ export default function App() {
         }
       }
 
-      // 3. Select next video in rotation (A -> B -> C -> D ...)
+      // 3. Select next video in rotation (or loop same single video cleanly from 0:00)
       const nextVidId = videoList[nextIndex];
       const nextVid = videos.find(v => v.id === nextVidId || v.videoId === nextVidId) || eligibleVideos[nextIndex % eligibleVideos.length];
+      const isSameVideoLoop = nextVid && (nextVid.id === p.assignedVideoId || nextVid.videoId === p.assignedVideoId?.replace(/^v_/, ''));
+
+      if (isSameVideoLoop) {
+        setTimeout(() => {
+          sendCommandToPlayerIframes(p.id, 'seekTo', [0, true]);
+          sendCommandToPlayerIframes(p.id, 'playVideo', []);
+          syncPlayerAudioAndSpeed(p, settingsRef.current.masterVolume, settingsRef.current.masterMuted, settingsRef.current.preferredQuality);
+        }, 40);
+      }
 
       const rotateEv: RecentEvent = {
         id: nextUid(`e_${p.id}`),
         type: 'assigned',
-        message: `${p.name} finished video -> auto-rotated to "${nextVid?.title || 'Next Video'}" (Round ${nextRounds + 1}/${settings.maxRotationRounds || 'Endless'})`,
+        message: `${p.name} finished video -> ${isSameVideoLoop ? 'replaying' : 'auto-rotated to'} "${nextVid?.title || 'Next Video'}" (Round ${nextRounds + 1}/${settings.maxRotationRounds || 'Endless'})`,
         timestamp: new Date().toISOString(),
         timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
       };
@@ -493,13 +645,15 @@ export default function App() {
         currentSessionWatchSeconds: 0,
         sessionStartTime: endTimeStr,
         ytPlayerState: -1,
-        ytSyncVerified: false,
+        ytSyncVerified: isSameVideoLoop ? true : false,
         progressPercent: 0,
         queueIndex: nextIndex,
         completedCount: item.completedCount + (forceManual ? 0 : 1),
         roundsCompleted: nextRounds,
         playbackRate: settings.randomizeSpeedOnRotate ? pickRandomPlaybackSpeed(item.playbackRate) : (item.playbackRate ?? 1),
-        status: 'Playing'
+        status: 'Playing',
+        proxyBlocked: false,
+        stopReason: undefined
       } : item);
     });
   };
@@ -522,7 +676,24 @@ export default function App() {
     setEvents(evs => [ev, ...evs.slice(0, 49)]);
   };
 
-  // High-Precision Real-Time Watch Clock (Counts ONLY while actively playing & verified in YouTube iframe)
+  // Reset all Watch Time & Playback Time counters back to 0:00
+  const handleResetWatchTimers = (reasonMessage = 'Recorded Watch Time and Playback Time reset to 0.') => {
+    const currentDay = getLocalDayKey();
+    watchDayRef.current = currentDay;
+    try { localStorage.setItem(STORAGE_KEYS.watchDay, JSON.stringify(currentDay)); } catch {}
+    setPlayers(prev => prev.map(resetPlayerWatchFields));
+    setHistory([]);
+    const ev: RecentEvent = {
+      id: nextUid('e'),
+      type: 'retry',
+      message: reasonMessage,
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    };
+    setEvents(evs => [ev, ...evs.slice(0, 49)]);
+  };
+
+  // High-Precision Real-Time Watch Clock (24h daily auto-reset + 12h max cutoff + live YouTube verification)
   useEffect(() => {
     lastWallTickRef.current = Date.now();
     const timer = setInterval(() => {
@@ -530,7 +701,28 @@ export default function App() {
       const dtSec = Math.min(2.5, Math.max(0, (nowMs - lastWallTickRef.current) / 1000));
       lastWallTickRef.current = nowMs;
 
+      // Automatic 24-hour daily rollover check
+      const currentDayKey = getLocalDayKey();
+      if (currentDayKey !== watchDayRef.current) {
+        watchDayRef.current = currentDayKey;
+        try { localStorage.setItem(STORAGE_KEYS.watchDay, JSON.stringify(currentDayKey)); } catch {}
+        setHistory([]);
+        setPlayers(prev => prev.map(resetPlayerWatchFields));
+        const rollEv: RecentEvent = {
+          id: nextUid('e_day'),
+          type: 'assigned',
+          message: `Daily 24-hour rollover (${currentDayKey}): Watch Time and Total Playback Time reset to 0.`,
+          timestamp: new Date().toISOString(),
+          timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+        };
+        setEvents(evs => [rollEv, ...evs.slice(0, 49)]);
+        return;
+      }
+
       if (dtSec <= 0) return;
+
+      const maxLimitHours = settingsRef.current.maxPlaybackHours ?? 12;
+      const maxPlaySeconds = maxLimitHours > 0 ? maxLimitHours * 3600 : 0;
 
       setPlayers(prevPlayers => {
         const playersToRotate: string[] = [];
@@ -538,6 +730,56 @@ export default function App() {
         const updated: Player[] = prevPlayers.map((p): Player => {
           if (p.status !== 'Playing' || !p.assignedVideoId) {
             return p;
+          }
+
+          // Proxy / VPN Runtime Guard
+          if (settingsRef.current.requireProxyToPlay !== false && !hasActiveProxyOrVpn(p)) {
+            sendCommandToPlayerIframes(p.id, 'pauseVideo');
+            return {
+              ...p,
+              status: 'Stopped',
+              ytPlayerState: 2,
+              proxyBlocked: true,
+              stopReason: !p.assignedProxy ? 'No proxy/VPN attached' : 'Attached proxy is offline'
+            };
+          }
+
+          // Enforce 12-hour maximum continuous/total playback cutoff
+          if (maxPlaySeconds > 0 && ((p.totalWatchSeconds ?? 0) >= maxPlaySeconds || (p.currentSessionWatchSeconds ?? 0) >= maxPlaySeconds)) {
+            sendCommandToPlayerIframes(p.id, 'pauseVideo');
+            const stopEv: RecentEvent = {
+              id: nextUid(`e_${p.id}`),
+              type: 'stopped',
+              message: `${p.name} reached the ${maxLimitHours}-hour max playback limit — stopped automatically.`,
+              timestamp: new Date().toISOString(),
+              timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+            };
+            setEvents(evs => [stopEv, ...evs.slice(0, 49)]);
+            const endTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+            const roundedSession = Math.round(p.currentSessionWatchSeconds ?? 0);
+            if (roundedSession > 0) {
+              setHistory(h => [{
+                id: nextUid(`h_${p.id}`),
+                dateKey: currentDayKey,
+                playerName: p.name,
+                videoId: p.assignedVideoId || undefined,
+                videoTitle: p.assignedVideoTitle || 'Video',
+                channelName: p.channelName,
+                sessionStart: p.sessionStartTime || endTimeStr,
+                sessionEnd: endTimeStr,
+                accumulatedTime: formatSessionSeconds(roundedSession),
+                watchSeconds: roundedSession,
+                completionStatus: 'Interrupted',
+                interruptionReason: `${maxLimitHours}h playback limit auto-stop`
+              }, ...h.slice(0, 199)]);
+            }
+            return {
+              ...p,
+              status: 'Stopped',
+              ytPlayerState: 2,
+              currentSessionWatchSeconds: 0,
+              stopReason: `${maxLimitHours}h limit reached — auto-stopped`
+            };
           }
 
           // Re-register YouTube listeners if iframe hasn't sent initial telemetry yet
@@ -548,22 +790,22 @@ export default function App() {
               const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${p.id}"]`);
               iframes.forEach(iframe => {
                 registerYouTubeListeners(iframe.contentWindow, p.id);
+                syncQualityToWindow(iframe.contentWindow, settingsRef.current.preferredQuality);
                 postYouTubeCommand(iframe.contentWindow, 'playVideo', []);
               });
             }
-            // Do NOT fabricate fake watch seconds while video hasn't actually started playing!
             return p;
           }
 
           // In Built-in Dashboard Player mode, only count time while YouTube playerState === 1 (Playing)
           if (p.playbackMode === 'Built-in Dashboard Player' && p.ytPlayerState !== 1) {
-            // If stuck in unstarted (-1) or cued (5), periodically nudge playback without counting time
             if (p.ytPlayerState === -1 || p.ytPlayerState === 5 || p.ytPlayerState === undefined) {
               const lastNudge = lastPlayNudgeRef.current[p.id] || 0;
               if (nowMs - lastNudge >= 2000) {
                 lastPlayNudgeRef.current[p.id] = nowMs;
                 const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${p.id}"]`);
                 iframes.forEach(iframe => {
+                  syncQualityToWindow(iframe.contentWindow, settingsRef.current.preferredQuality);
                   postYouTubeCommand(iframe.contentWindow, 'playVideo', []);
                 });
               }
@@ -615,6 +857,7 @@ export default function App() {
             if (roundedSession > 0) {
               const histItem: PlaybackHistoryRecord = {
                 id: nextUid(`h_${p.id}`),
+                dateKey: currentDayKey,
                 playerName: p.name,
                 videoId: p.assignedVideoId,
                 videoTitle: p.assignedVideoTitle || 'Video',
@@ -663,7 +906,7 @@ export default function App() {
     return () => clearInterval(timer);
   }, [settings.autoRotateOnEnd, settings.maxRotationRounds, playerQueues, videos]);
 
-  // YouTube IFrame PostMessage Listener (Instant completion detection, pause detection, and duration sync)
+  // YouTube IFrame PostMessage Listener (Instant completion, error detection, quality enforcement, pause, and duration sync)
   useEffect(() => {
     const handleYouTubeMessage = (event: MessageEvent) => {
       if (!event.origin.includes('youtube.com') && !event.origin.includes('youtube-nocookie.com')) {
@@ -695,6 +938,60 @@ export default function App() {
 
       if (!targetPlayerId) return;
 
+      // Handle YouTube embed / playback failures immediately
+      if (payload.event === 'onError') {
+        const errCode = payload.info;
+        const reason =
+          errCode === 2 ? 'Invalid video ID' :
+          errCode === 5 ? 'HTML5 player error' :
+          errCode === 100 ? 'Video removed or private' :
+          errCode === 101 || errCode === 150 ? 'Embed disabled by owner' :
+          `Playback error (${String(errCode)})`;
+
+        sendCommandToPlayerIframes(targetPlayerId, 'pauseVideo');
+        setPlayers(prev => prev.map(p => {
+          if (p.id !== targetPlayerId) return p;
+          const endTimeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+          const roundedSession = Math.round(p.currentSessionWatchSeconds ?? 0);
+          setHistory(h => [{
+            id: nextUid(`h_${p.id}`),
+            dateKey: getLocalDayKey(),
+            playerName: p.name,
+            videoId: p.assignedVideoId || undefined,
+            videoTitle: p.assignedVideoTitle || 'Video',
+            channelName: p.channelName,
+            sessionStart: p.sessionStartTime || endTimeStr,
+            sessionEnd: endTimeStr,
+            accumulatedTime: formatSessionSeconds(roundedSession),
+            watchSeconds: roundedSession,
+            completionStatus: 'Error',
+            interruptionReason: reason
+          }, ...h.slice(0, 199)]);
+          const errEv: RecentEvent = {
+            id: nextUid(`e_${p.id}`),
+            type: 'error',
+            message: `${p.name} playback failed (${reason}) — stream stopped.`,
+            timestamp: new Date().toISOString(),
+            timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+          };
+          setEvents(evs => [errEv, ...evs.slice(0, 49)]);
+          return {
+            ...p,
+            status: 'Error',
+            ytPlayerState: -1,
+            failedCount: (p.failedCount || 0) + 1,
+            currentSessionWatchSeconds: 0,
+            stopReason: reason
+          };
+        }));
+        return;
+      }
+
+      if (payload.event === 'onPlaybackQualityChange' && typeof payload.info === 'string') {
+        const badge = formatYtQualityBadge(payload.info);
+        setPlayers(prev => prev.map(p => p.id === targetPlayerId ? { ...p, actualQuality: badge } : p));
+      }
+
       if (payload.event === 'onReady') {
         const matchedPlayer = playersRef.current.find(p => p.id === targetPlayerId);
         if (matchedPlayer) {
@@ -703,10 +1000,14 @@ export default function App() {
             event.source as Window,
             matchedPlayer,
             settingsRef.current.masterVolume,
-            settingsRef.current.masterMuted
+            settingsRef.current.masterMuted,
+            settingsRef.current.preferredQuality
           );
-          if (matchedPlayer.status === 'Playing') {
+          const blocked = settingsRef.current.requireProxyToPlay !== false && !hasActiveProxyOrVpn(matchedPlayer);
+          if (matchedPlayer.status === 'Playing' && !blocked) {
             postYouTubeCommand(event.source as Window, 'playVideo', []);
+          } else if (blocked) {
+            postYouTubeCommand(event.source as Window, 'pauseVideo', []);
           }
         }
         setPlayers(prev => prev.map(p => p.id === targetPlayerId ? { ...p, ytSyncVerified: true } : p));
@@ -716,10 +1017,13 @@ export default function App() {
         payload.event === 'infoDelivery' ? payload.info?.playerState :
         payload.event === 'onStateChange' ? payload.info : undefined;
 
-      // Sync real duration, real currentTime, and real YouTube playback state
+      // Sync real duration, real currentTime, actual quality, and real YouTube playback state
       if (payload.event === 'infoDelivery' && payload.info) {
         const realDuration = payload.info.duration ? Math.round(payload.info.duration) : 0;
         const realCurrent = typeof payload.info.currentTime === 'number' ? payload.info.currentTime : null;
+        const deliveredQuality = typeof payload.info.playbackQuality === 'string'
+          ? formatYtQualityBadge(payload.info.playbackQuality)
+          : undefined;
 
         setPlayers(prev => prev.map(p => {
           if (p.id !== targetPlayerId) return p;
@@ -736,7 +1040,8 @@ export default function App() {
             currentSeconds: nextCur,
             progressPercent: prog,
             ytSyncVerified: true,
-            ytPlayerState: nextYtState
+            ytPlayerState: nextYtState,
+            actualQuality: deliveredQuality || p.actualQuality
           };
         }));
       } else if (typeof playerState === 'number') {
@@ -747,15 +1052,34 @@ export default function App() {
         } : p));
       }
 
-      // When YouTube confirms Playing (1), sync audio/speed & stamp session start if needed
+      // When YouTube confirms Playing (1) or Buffering (3), enforce preferred quality & audio/speed
+      if (playerState === 1 || playerState === 3) {
+        const matchedPlayer = playersRef.current.find(p => p.id === targetPlayerId);
+        if (matchedPlayer) {
+          syncQualityToWindow(event.source as Window, settingsRef.current.preferredQuality);
+        }
+      }
+
       if (playerState === 1) {
         const matchedPlayer = playersRef.current.find(p => p.id === targetPlayerId);
         if (matchedPlayer) {
+          if (settingsRef.current.requireProxyToPlay !== false && !hasActiveProxyOrVpn(matchedPlayer)) {
+            postYouTubeCommand(event.source as Window, 'pauseVideo', []);
+            setPlayers(prev => prev.map(p => p.id === targetPlayerId ? {
+              ...p,
+              status: 'Stopped',
+              ytPlayerState: 2,
+              proxyBlocked: true,
+              stopReason: !p.assignedProxy ? 'No proxy/VPN attached' : 'Attached proxy is offline'
+            } : p));
+            return;
+          }
           syncAudioAndSpeedToWindow(
             event.source as Window,
             matchedPlayer,
             settingsRef.current.masterVolume,
-            settingsRef.current.masterMuted
+            settingsRef.current.masterMuted,
+            settingsRef.current.preferredQuality
           );
           if (!matchedPlayer.sessionStartTime) {
             const startStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
@@ -786,6 +1110,7 @@ export default function App() {
               if (p.assignedVideoId && roundedSession > 0) {
                 const histItem: PlaybackHistoryRecord = {
                   id: nextUid(`h_${p.id}`),
+                  dateKey: getLocalDayKey(),
                   playerName: p.name,
                   videoId: p.assignedVideoId,
                   videoTitle: p.assignedVideoTitle || 'Video',
@@ -886,12 +1211,19 @@ export default function App() {
     setEvents(prev => [newEv, ...prev.slice(0, 49)]);
   };
 
-  // One-click Auto Assign all channel videos to dedicated Built-in player slots
-  const handleAutoAssignAllToBuiltIn = (overrideVideos?: VideoItem[], autoExpand = true) => {
+  // One-click Auto Assign all channel videos to dedicated Built-in player slots (resets watch/playback timers on load)
+  const handleAutoAssignAllToBuiltIn = (overrideVideos?: VideoItem[], autoExpand = true, resetTimers = true) => {
     const vids = overrideVideos || videos;
     const eligibleVideos = vids.filter(v => v.included && v.availability === 'Available');
     if (eligibleVideos.length === 0) {
-      alert('No eligible videos found in Channel Library. Please connect a YouTube channel first.');
+      const noVidEv: RecentEvent = {
+        id: nextUid('e'),
+        type: 'error',
+        message: 'No eligible videos found in Channel Library. Connect a channel or load a video link first.',
+        timestamp: new Date().toISOString(),
+        timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+      };
+      setEvents(prev => [noVidEv, ...prev.slice(0, 49)]);
       return;
     }
 
@@ -915,42 +1247,46 @@ export default function App() {
         ? (existingPlayer.assignedProxy ?? null)
         : (activeProxyPool.length > 0 ? activeProxyPool[i % activeProxyPool.length] : null);
 
-      // Sequential rotating queue for each player
       const q: string[] = [];
       for (let j = 0; j < eligibleVideos.length; j++) {
         q.push(eligibleVideos[(i + j) % eligibleVideos.length].id);
       }
       newQueues[id] = q;
 
-      const isSameVideo = existingPlayer?.assignedVideoId === assignedVid.id;
       updatedPlayers.push({
         id,
         name,
         assignedVideoId: assignedVid.id,
         assignedVideoTitle: assignedVid.title,
         channelName: assignedVid.channelName,
-        status: existingPlayer?.status === 'Playing' ? 'Playing' : 'Waiting',
+        status: existingPlayer?.status === 'Playing' && (!settings.requireProxyToPlay || (proxy && proxy.status !== 'offline')) ? 'Playing' : 'Waiting',
         durationSeconds: assignedVid.durationSeconds || 0,
-        currentSeconds: isSameVideo && existingPlayer ? existingPlayer.currentSeconds : 0,
-        progressPercent: isSameVideo && existingPlayer ? existingPlayer.progressPercent : 0,
+        currentSeconds: 0,
+        progressPercent: 0,
         playbackMode: 'Built-in Dashboard Player',
         queueIndex: 0,
-        completedCount: existingPlayer ? existingPlayer.completedCount : 0,
-        failedCount: existingPlayer ? existingPlayer.failedCount : 0,
-        skippedCount: existingPlayer ? existingPlayer.skippedCount : 0,
-        roundsCompleted: existingPlayer?.roundsCompleted || 0,
-        totalWatchSeconds: existingPlayer?.totalWatchSeconds || 0,
-        totalContentSeconds: existingPlayer?.totalContentSeconds || 0,
-        currentSessionWatchSeconds: isSameVideo ? (existingPlayer?.currentSessionWatchSeconds || 0) : 0,
-        ytSyncVerified: isSameVideo ? existingPlayer?.ytSyncVerified : false,
-        ytPlayerState: isSameVideo ? existingPlayer?.ytPlayerState : -1,
+        completedCount: resetTimers ? 0 : (existingPlayer ? existingPlayer.completedCount : 0),
+        failedCount: resetTimers ? 0 : (existingPlayer ? existingPlayer.failedCount : 0),
+        skippedCount: resetTimers ? 0 : (existingPlayer ? existingPlayer.skippedCount : 0),
+        roundsCompleted: resetTimers ? 0 : (existingPlayer?.roundsCompleted || 0),
+        totalWatchSeconds: resetTimers ? 0 : (existingPlayer?.totalWatchSeconds || 0),
+        totalContentSeconds: resetTimers ? 0 : (existingPlayer?.totalContentSeconds || 0),
+        currentSessionWatchSeconds: 0,
+        sessionStartTime: undefined,
+        ytSyncVerified: false,
+        ytPlayerState: -1,
         volume: existingPlayer?.volume ?? settings.masterVolume,
         isMuted: existingPlayer?.isMuted ?? settings.masterMuted,
         playbackRate: existingPlayer?.playbackRate ?? 1,
-        assignedProxy: proxy || existingPlayer?.assignedProxy || null
+        assignedProxy: proxy || null,
+        proxyBlocked: false,
+        stopReason: undefined
       });
     }
 
+    if (resetTimers) {
+      setHistory([]);
+    }
     setPlayers(updatedPlayers);
     setPlayerQueues(newQueues);
     setSettings(prev => ({
@@ -962,7 +1298,91 @@ export default function App() {
     const newEv: RecentEvent = {
       id: nextUid('e'),
       type: 'assigned',
-      message: `Automatically assigned ${Math.min(eligibleVideos.length, targetCount)} channel videos sequentially across ${updatedPlayers.length} player slots in Built-in Dashboard Player mode.`,
+      message: `Loaded ${Math.min(eligibleVideos.length, targetCount)} video(s) across ${updatedPlayers.length} player slots (${resetTimers ? 'watch time reset to 0' : 'timers kept'}).`,
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    };
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
+  };
+
+  // Load ONE single video link across multiple player slots to play multiple times
+  const handleLoadSingleVideo = async (videoUrl: string, requestedSlots: number, repeatRounds: number) => {
+    const res = await fetch(`/api/youtube/video?url=${encodeURIComponent(videoUrl)}`);
+    const data = await res.json();
+    if (!res.ok || !data.video) {
+      throw new Error(data.error || 'Could not resolve this YouTube video link.');
+    }
+
+    const loadedVideo: VideoItem = data.video;
+    if (loadedVideo.availability === 'Embed Disabled') {
+      throw new Error(`"${loadedVideo.title}" has embedding disabled by the uploader on YouTube and cannot play inside embedded players.`);
+    }
+
+    setVideos(prev => [loadedVideo, ...prev.filter(v => v.videoId !== loadedVideo.videoId)]);
+
+    const slotCount = Math.max(1, Math.min(50, requestedSlots || players.length || 5));
+    const activeProxyPool = !settings.preferredProxyType || settings.preferredProxyType === 'ALL'
+      ? proxies
+      : proxies.filter(prx => (prx.type || 'HTTP') === settings.preferredProxyType);
+
+    const updatedPlayers: Player[] = [];
+    const newQueues: Record<string, string[]> = {};
+
+    for (let i = 0; i < slotCount; i++) {
+      const existingPlayer = players[i];
+      const name = existingPlayer ? existingPlayer.name : getPlayerName(i);
+      const id = existingPlayer ? existingPlayer.id : nextUid(`p_${i}`);
+      const proxy = existingPlayer
+        ? (existingPlayer.assignedProxy ?? null)
+        : (activeProxyPool.length > 0 ? activeProxyPool[i % activeProxyPool.length] : null);
+
+      newQueues[id] = [loadedVideo.id];
+      updatedPlayers.push({
+        id,
+        name,
+        assignedVideoId: loadedVideo.id,
+        assignedVideoTitle: loadedVideo.title,
+        channelName: loadedVideo.channelName,
+        status: 'Waiting',
+        durationSeconds: loadedVideo.durationSeconds || 0,
+        currentSeconds: 0,
+        progressPercent: 0,
+        playbackMode: 'Built-in Dashboard Player',
+        queueIndex: 0,
+        completedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        roundsCompleted: 0,
+        totalWatchSeconds: 0,
+        totalContentSeconds: 0,
+        currentSessionWatchSeconds: 0,
+        sessionStartTime: undefined,
+        ytSyncVerified: false,
+        ytPlayerState: -1,
+        volume: existingPlayer?.volume ?? settings.masterVolume,
+        isMuted: existingPlayer?.isMuted ?? settings.masterMuted,
+        playbackRate: existingPlayer?.playbackRate ?? 1,
+        assignedProxy: proxy || null,
+        proxyBlocked: false,
+        stopReason: undefined
+      });
+    }
+
+    setHistory([]);
+    setPlayerQueues(newQueues);
+    setPlayers(updatedPlayers);
+    setSettings(prev => ({
+      ...prev,
+      playbackMode: 'Built-in Dashboard Player',
+      playerCount: slotCount,
+      autoRotateOnEnd: true,
+      maxRotationRounds: repeatRounds
+    }));
+
+    const newEv: RecentEvent = {
+      id: nextUid('e'),
+      type: 'assigned',
+      message: `Loaded single video "${loadedVideo.title}" onto ${slotCount} player slot(s) (${repeatRounds === 0 ? 'Endless Loop' : `${repeatRounds} repeat rounds`}) — watch timers reset to 0.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -994,7 +1414,10 @@ export default function App() {
   const handleRetryVideo = (playerId: string) => {
     setPlayers(prev => prev.map(p => {
       if (p.id !== playerId) return p;
-      return { ...p, status: 'Playing' };
+      if (settings.requireProxyToPlay !== false && !hasActiveProxyOrVpn(p)) {
+        return { ...p, status: 'Stopped', proxyBlocked: true, stopReason: 'No proxy/VPN attached' };
+      }
+      return { ...p, status: 'Playing', proxyBlocked: false, stopReason: undefined };
     }));
   };
 
@@ -1004,7 +1427,7 @@ export default function App() {
 
   const handleResetRotation = () => {
     generateAndAssignQueues();
-    setPlayers(prev => prev.map(p => ({ ...p, completedCount: 0, failedCount: 0, skippedCount: 0, queueIndex: 0, roundsCompleted: 0, currentSeconds: 0, progressPercent: 0 })));
+    setPlayers(prev => prev.map(resetPlayerWatchFields));
   };
 
   const handleUpdateSettings = (newSettings: Partial<AppSettings>) => {
@@ -1012,6 +1435,35 @@ export default function App() {
       const updated = { ...prev, ...newSettings };
       if (newSettings.playbackMode && newSettings.playbackMode !== prev.playbackMode) {
         setPlayers(current => current.map(p => ({ ...p, playbackMode: newSettings.playbackMode! })));
+      }
+      if (newSettings.preferredQuality && newSettings.preferredQuality !== prev.preferredQuality) {
+        // Force YouTube players to drop buffered high-res chunks and switch immediately to selected quality
+        const qualityChoice = newSettings.preferredQuality;
+        playersRef.current.forEach(p => {
+          const rawId = p.assignedVideoId || '';
+          const matchedV = videos.find(v => v.id === rawId || v.videoId === rawId);
+          const cleanVid = matchedV?.videoId || rawId.replace(/^v_/, '');
+          if (cleanVid) {
+            const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${p.id}"]`);
+            iframes.forEach(iframe => {
+              forceQualityWithReloadToWindow(
+                iframe.contentWindow,
+                cleanVid,
+                qualityChoice,
+                p.currentSeconds,
+                p.status === 'Playing'
+              );
+            });
+          }
+        });
+        const qEv: RecentEvent = {
+          id: nextUid('e'),
+          type: 'assigned',
+          message: `Switched video stream quality to ${qualityChoice} across all active players.`,
+          timestamp: new Date().toISOString(),
+          timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+        };
+        setEvents(evs => [qEv, ...evs.slice(0, 49)]);
       }
       if (newSettings.playerCount !== undefined && newSettings.playerCount !== players.length) {
         const count = newSettings.playerCount;
@@ -1055,7 +1507,6 @@ export default function App() {
 
   const handleStartPlayback = () => {
     if (players.length === 0) {
-      alert('No player slots configured. Please go to Player Manager to add player slots.');
       setActiveTab('players');
       return;
     }
@@ -1065,26 +1516,51 @@ export default function App() {
       if (videos.length > 0) {
         generateAndAssignQueues();
       } else {
-        alert('No videos available. Please connect a YouTube channel in the Channel Library first.');
         setActiveTab('channels');
         return;
       }
     }
 
+    const enforceProxy = settings.requireProxyToPlay !== false;
+    let startedCount = 0;
+    let blockedCount = 0;
     const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
     lastWallTickRef.current = Date.now();
-    setPlayers(prev => {
-      const next = prev.map(p => {
-        sendCommandToPlayerIframes(p.id, 'playVideo');
-        syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted);
-        return { ...p, status: 'Playing' as const, sessionStartTime: p.sessionStartTime || nowStr };
-      });
-      return next;
-    });
+
+    setPlayers(prev => prev.map(p => {
+      if (enforceProxy && !hasActiveProxyOrVpn(p)) {
+        blockedCount += 1;
+        sendCommandToPlayerIframes(p.id, 'pauseVideo');
+        return {
+          ...p,
+          status: 'Stopped' as const,
+          ytPlayerState: 2,
+          proxyBlocked: true,
+          stopReason: !p.assignedProxy ? 'No proxy/VPN attached' : 'Attached proxy is offline'
+        };
+      }
+      startedCount += 1;
+      sendCommandToPlayerIframes(p.id, 'playVideo');
+      syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted, settings.preferredQuality);
+      return {
+        ...p,
+        status: 'Playing' as const,
+        proxyBlocked: false,
+        stopReason: undefined,
+        sessionStartTime: p.sessionStartTime || nowStr
+      };
+    }));
+
+    const msg = blockedCount > 0 && startedCount === 0
+      ? `Playback blocked across all ${blockedCount} player(s): no proxy/VPN attached. Attach a proxy first.`
+      : blockedCount > 0
+      ? `Started ${startedCount} player(s). Skipped ${blockedCount} player(s) without an active proxy/VPN.`
+      : `Playback session started in ${settings.playbackMode} mode across ${startedCount} player slot(s).`;
+
     const newEvent: RecentEvent = {
       id: nextUid('e'),
-      type: 'start',
-      message: `Playback session started in ${settings.playbackMode} mode across active player slots.`,
+      type: blockedCount > 0 && startedCount === 0 ? 'error' : 'start',
+      message: msg,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -1096,17 +1572,44 @@ export default function App() {
     if (videos.length > 0 && !players.some(p => p.assignedVideoId)) {
       generateAndAssignQueues();
     }
+    const enforceProxy = settings.requireProxyToPlay !== false;
+    let startedCount = 0;
+    let blockedCount = 0;
     const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
     lastWallTickRef.current = Date.now();
+
     setPlayers(prev => prev.map(p => {
+      if (enforceProxy && !hasActiveProxyOrVpn(p)) {
+        blockedCount += 1;
+        sendCommandToPlayerIframes(p.id, 'pauseVideo');
+        return {
+          ...p,
+          status: 'Stopped',
+          ytPlayerState: 2,
+          proxyBlocked: true,
+          stopReason: !p.assignedProxy ? 'No proxy/VPN attached' : 'Attached proxy is offline'
+        };
+      }
+      startedCount += 1;
       sendCommandToPlayerIframes(p.id, 'playVideo');
-      syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted);
-      return { ...p, status: 'Playing', sessionStartTime: p.sessionStartTime || nowStr };
+      syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted, settings.preferredQuality);
+      return {
+        ...p,
+        status: 'Playing',
+        proxyBlocked: false,
+        stopReason: undefined,
+        sessionStartTime: p.sessionStartTime || nowStr
+      };
     }));
+
     const newEv: RecentEvent = {
       id: nextUid('e'),
-      type: 'start',
-      message: 'Global command: Play All executed across all player slots.',
+      type: blockedCount > 0 && startedCount === 0 ? 'error' : 'start',
+      message: blockedCount > 0 && startedCount === 0
+        ? `Play All blocked: no player slots have an active proxy/VPN attached.`
+        : blockedCount > 0
+        ? `Play All started ${startedCount} slot(s); ${blockedCount} skipped (no proxy/VPN).`
+        : `Global command: Play All executed across ${startedCount} player slots.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -1130,12 +1633,33 @@ export default function App() {
 
   const handleTogglePlayerStatus = (playerId: string) => {
     const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    const enforceProxy = settings.requireProxyToPlay !== false;
     setPlayers(prev => prev.map(p => {
       if (p.id !== playerId) return p;
-      const nextStatus = p.status === 'Playing' ? 'Stopped' : 'Playing';
+      const wantsPlay = p.status !== 'Playing';
+      if (wantsPlay && enforceProxy && !hasActiveProxyOrVpn(p)) {
+        sendCommandToPlayerIframes(p.id, 'pauseVideo');
+        const blockedEv: RecentEvent = {
+          id: nextUid(`e_${p.id}`),
+          type: 'error',
+          message: `${p.name} blocked: No VPN/proxy attached. Assign an online proxy in Proxy Manager before playing.`,
+          timestamp: new Date().toISOString(),
+          timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+        };
+        setEvents(evs => [blockedEv, ...evs.slice(0, 49)]);
+        return {
+          ...p,
+          status: 'Stopped',
+          ytPlayerState: 2,
+          proxyBlocked: true,
+          stopReason: !p.assignedProxy ? 'No proxy/VPN attached' : 'Attached proxy is offline'
+        };
+      }
+
+      const nextStatus = wantsPlay ? 'Playing' : 'Stopped';
       sendCommandToPlayerIframes(p.id, nextStatus === 'Playing' ? 'playVideo' : 'pauseVideo');
       if (nextStatus === 'Playing') {
-        syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted);
+        syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted, settings.preferredQuality);
       }
       const newEv: RecentEvent = {
         id: nextUid(`e_${p.id}`),
@@ -1148,6 +1672,8 @@ export default function App() {
       return {
         ...p,
         status: nextStatus,
+        proxyBlocked: false,
+        stopReason: nextStatus === 'Playing' ? undefined : p.stopReason,
         ytPlayerState: nextStatus === 'Playing' ? p.ytPlayerState : 2,
         sessionStartTime: nextStatus === 'Playing' ? (p.sessionStartTime || nowStr) : p.sessionStartTime
       };
@@ -1235,10 +1761,15 @@ export default function App() {
       setReturningChannelAlert(null);
     }
 
+    // Always reset watch & playback counters to 0 when loading a new channel
+    setHistory([]);
     if (autoAssignBuiltIn && updatedVideos.length > 0) {
-      handleAutoAssignAllToBuiltIn(updatedVideos, autoExpandSlots);
-    } else if (updatedVideos.length > 0 && players.length > 0) {
-      generateAndAssignQueues(updatedVideos, players);
+      handleAutoAssignAllToBuiltIn(updatedVideos, autoExpandSlots, true);
+    } else {
+      setPlayers(prev => prev.map(resetPlayerWatchFields));
+      if (updatedVideos.length > 0 && players.length > 0) {
+        generateAndAssignQueues(updatedVideos, players.map(resetPlayerWatchFields));
+      }
     }
 
     const deltaSign = mergeResult.channelDelta >= 0 ? '+' : '';
@@ -1246,8 +1777,8 @@ export default function App() {
       id: nextUid('e'),
       type: 'assigned',
       message: mergeResult.isReturning
-        ? `Returning channel recognized: "${trackedChannel.title}" (Import #${mergeResult.channelSnapshot.importCount}) — Before: ${mergeResult.channelSnapshot.initialViews.toLocaleString()} → After: ${mergeResult.channelSnapshot.latestViews.toLocaleString()} views (${deltaSign}${mergeResult.channelDelta.toLocaleString()}).`
-        : `Connected channel "${trackedChannel.title}" (${mergeResult.channelSnapshot.initialViews.toLocaleString()} baseline views) and assigned ${updatedVideos.length} videos in ${autoAssignBuiltIn ? 'Built-in Dashboard Player' : settings.playbackMode} mode.`,
+        ? `Returning channel "${trackedChannel.title}" (Import #${mergeResult.channelSnapshot.importCount}) — watch timers reset to 0. Views: ${mergeResult.channelSnapshot.initialViews.toLocaleString()} → ${mergeResult.channelSnapshot.latestViews.toLocaleString()} (${deltaSign}${mergeResult.channelDelta.toLocaleString()}).`
+        : `Connected channel "${trackedChannel.title}" (${mergeResult.channelSnapshot.initialViews.toLocaleString()} baseline views) and assigned ${updatedVideos.length} videos — watch timers reset to 0.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
@@ -1392,6 +1923,7 @@ export default function App() {
               onRotateAll={handleRotateAllPlayersToNext}
               onRotatePlayer={(id) => handleRotatePlayerToNext(id, true)}
               onResetRounds={handleResetRounds}
+              onResetWatchTimers={() => handleResetWatchTimers()}
               onMasterVolumeChange={handleMasterVolumeChange}
               onMasterMuteToggle={handleMasterMuteToggle}
               onPlayerVolumeChange={handlePlayerVolumeChange}
@@ -1407,12 +1939,14 @@ export default function App() {
             <ChannelLibraryView 
               videos={videos}
               channels={channels}
+              playerCount={players.length}
               viewSnapshots={viewSnapshots}
               returningAlert={returningChannelAlert}
               onDismissReturningAlert={() => setReturningChannelAlert(null)}
               onToggleInclude={handleToggleIncludeVideo}
               onSelectAll={handleSelectAllVideos}
               onAddChannel={handleAddChannel}
+              onLoadSingleVideo={handleLoadSingleVideo}
               onRemoveChannel={handleRemoveChannel}
               onRefreshChannel={handleRefreshChannel}
               onResetBaseline={handleResetChannelBaseline}
