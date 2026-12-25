@@ -69,7 +69,7 @@ export const BuiltInPlayerModal: React.FC<BuiltInPlayerModalProps> = ({ player, 
                 <h3 className="font-bold text-sm text-white">{player.name} – Built-in Player</h3>
                 {player.assignedProxy && (
                   <span className="text-[10px] bg-cyan-950 text-cyan-300 border border-cyan-800/60 px-2 py-0.5 rounded-full font-mono">
-                    {player.assignedProxy.country?.split(' ')[0] || '🌐'} {player.assignedProxy.host}:{player.assignedProxy.port}
+                    [{player.assignedProxy.type || 'HTTP'}] {player.assignedProxy.host}:{player.assignedProxy.port}
                   </span>
                 )}
               </div>

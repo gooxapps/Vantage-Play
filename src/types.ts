@@ -6,10 +6,12 @@ export type VideoOrder = 'Random' | 'Chronological' | 'Custom';
 export type PreferredQuality = '144p (Lowest)' | '360p' | '720p' | 'Auto';
 
 export type ProxyHealthStatus = 'online' | 'offline' | 'checking' | 'unchecked';
+export type ProxyType = 'HTTP' | 'HTTPS' | 'SOCKS4' | 'SOCKS5';
 
 export interface ProxyItem {
   id: string;
   raw: string;
+  type?: ProxyType;
   host: string;
   port: string;
   username?: string;
@@ -159,4 +161,5 @@ export interface AppSettings {
   masterVolume: number; // 0 to 100
   masterMuted: boolean;
   randomizeSpeedOnRotate?: boolean;
+  preferredProxyType?: ProxyType | 'ALL';
 }

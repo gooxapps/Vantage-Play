@@ -46,6 +46,7 @@ const STORAGE_KEYS = {
   videos: 'vantage_videos_v1',
   excludedVideoIds: 'vantage_excluded_video_ids_v1',
   players: 'vantage_players_v1',
+  proxies: 'vantage_proxies_v1',
   queues: 'vantage_queues_v1',
   settings: 'vantage_settings_v1',
   history: 'vantage_history_v1'
@@ -77,10 +78,14 @@ export default function App() {
   } | null>(null);
 
   const [proxies, setProxies] = useState<ProxyItem[]>(() => {
-    // Pre-populate with user's uploaded Webshare proxies and assign to players
+    const saved = safeReadStorage<ProxyItem[] | null>(STORAGE_KEYS.proxies, null);
+    if (Array.isArray(saved)) {
+      return saved.map(p => ({ ...p, type: p.type || 'HTTP' }));
+    }
+    // Pre-populate on first visit with initial proxies
     return initialLoadedProxies.map((prx, idx) => {
       const playerLetter = idx < 5 ? `Player ${String.fromCharCode(65 + idx)}` : undefined;
-      return { ...prx, assignedPlayerName: playerLetter };
+      return { ...prx, type: prx.type || 'HTTP', assignedPlayerName: playerLetter };
     });
   });
 
@@ -229,8 +234,13 @@ export default function App() {
     masterVolume: 25,
     masterMuted: false,
     randomizeSpeedOnRotate: false,
+    preferredProxyType: 'ALL',
     ...safeReadStorage<Partial<AppSettings>>(STORAGE_KEYS.settings, {})
   }));
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.proxies, JSON.stringify(proxies)); } catch {}
+  }, [proxies]);
 
   useEffect(() => {
     try { localStorage.setItem(STORAGE_KEYS.channels, JSON.stringify(channels)); } catch {}
@@ -855,8 +865,11 @@ export default function App() {
       }
       p.playbackMode = settings.playbackMode || 'Built-in Dashboard Player';
       p.queueIndex = 0;
-      if (!p.assignedProxy && proxies.length > 0) {
-        p.assignedProxy = proxies[idx % proxies.length];
+      const activeTypePool = !settings.preferredProxyType || settings.preferredProxyType === 'ALL'
+        ? proxies
+        : proxies.filter(prx => (prx.type || 'HTTP') === settings.preferredProxyType);
+      if (!p.assignedProxy && activeTypePool.length > 0) {
+        p.assignedProxy = activeTypePool[idx % activeTypePool.length];
       }
     });
 
@@ -889,12 +902,18 @@ export default function App() {
     const updatedPlayers: Player[] = [];
     const newQueues: Record<string, string[]> = {};
 
+    const activeProxyPool = !settings.preferredProxyType || settings.preferredProxyType === 'ALL'
+      ? proxies
+      : proxies.filter(prx => (prx.type || 'HTTP') === settings.preferredProxyType);
+
     for (let i = 0; i < targetCount; i++) {
       const assignedVid = eligibleVideos[i % eligibleVideos.length];
       const existingPlayer = players[i];
       const name = existingPlayer ? existingPlayer.name : getPlayerName(i);
       const id = existingPlayer ? existingPlayer.id : nextUid(`p_${i}`);
-      const proxy = proxies.length > 0 ? proxies[i % proxies.length] : null;
+      const proxy = existingPlayer
+        ? (existingPlayer.assignedProxy ?? null)
+        : (activeProxyPool.length > 0 ? activeProxyPool[i % activeProxyPool.length] : null);
 
       // Sequential rotating queue for each player
       const q: string[] = [];
@@ -1433,8 +1452,10 @@ export default function App() {
             <ProxyManagerView 
               players={players}
               proxies={proxies}
+              settings={settings}
               onUpdateProxies={setProxies}
               onUpdatePlayers={setPlayers}
+              onUpdateSettings={handleUpdateSettings}
               onNavigateTab={setActiveTab}
             />
           )}

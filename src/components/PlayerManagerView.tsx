@@ -27,7 +27,7 @@ import {
   Bot,
   Shuffle
 } from 'lucide-react';
-import { Player, VideoItem, AppSettings, PlaybackMode, ProxyItem } from '../types';
+import { Player, VideoItem, AppSettings, PlaybackMode, ProxyItem, ProxyType } from '../types';
 import { BuiltInPlayerModal } from './BuiltInPlayerModal';
 import { YouTubeSlotFrame } from './YouTubeSlotFrame';
 import { nextUid } from '../utils/uid';
@@ -393,7 +393,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                     </div>
                     {p.assignedProxy && (
                       <span className="text-[10px] text-cyan-300 font-mono bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-800/40">
-                        {p.assignedProxy.country?.split(' ')[0] || '🌐'} {p.assignedProxy.host}:{p.assignedProxy.port}
+                        [{p.assignedProxy.type || 'HTTP'}] {p.assignedProxy.host}:{p.assignedProxy.port}
                       </span>
                     )}
                   </div>
@@ -908,24 +908,51 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                   </div>
                 </div>
 
-                {/* Assigned Proxy Badge with Location */}
-                <div 
-                  onClick={() => onNavigateTab('proxies')}
-                  className="bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl px-3 py-2 flex items-center justify-between cursor-pointer transition-colors"
-                  title="Click to view in Proxy Manager"
-                >
-                  <div className="flex items-center space-x-2">
-                    <Globe className="w-3.5 h-3.5 text-cyan-600" />
-                    <span className="font-semibold text-slate-700">Proxy:</span>
+                {/* Attach / Change Proxy for this Browser Player */}
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center space-x-1.5">
+                      <Globe className="w-3.5 h-3.5 text-cyan-600" />
+                      <span className="font-semibold text-slate-700 text-[11px]">Attached Proxy</span>
+                      {player.assignedProxy && (
+                        <span className="text-[10px] font-extrabold bg-blue-100 text-blue-800 px-1.5 py-0.5 rounded">
+                          {player.assignedProxy.type || 'HTTP'}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab('proxies')}
+                      className="text-[10px] font-bold text-blue-600 hover:underline"
+                    >
+                      Manage Pool
+                    </button>
                   </div>
-                  {player.assignedProxy ? (
-                    <span className="font-mono font-bold text-slate-900 text-[11px] flex items-center space-x-1.5">
-                      <span>{player.assignedProxy.country ? player.assignedProxy.country.split(' ')[0] : '🌐'}</span>
-                      <span>{player.assignedProxy.host}:{player.assignedProxy.port}</span>
-                    </span>
-                  ) : (
-                    <span className="text-slate-400 italic text-[11px]">Direct (No Proxy)</span>
-                  )}
+
+                  <select
+                    value={player.assignedProxy?.id || ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const chosen = val ? proxies.find(prx => prx.id === val) || null : null;
+                      handleUpdatePlayerField(player.id, 'assignedProxy', chosen);
+                    }}
+                    className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-[11px] font-mono font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="">Direct (No Proxy Attached)</option>
+                    {(['HTTP', 'HTTPS', 'SOCKS4', 'SOCKS5'] as ProxyType[]).map(t => {
+                      const matching = proxies.filter(prx => (prx.type || 'HTTP') === t);
+                      if (matching.length === 0) return null;
+                      return (
+                        <optgroup key={t} label={`${t} Proxies (${matching.length})`}>
+                          {matching.map(prx => (
+                            <option key={prx.id} value={prx.id}>
+                              [{t}] {prx.host}:{prx.port}{prx.city ? ` (${prx.city})` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })}
+                  </select>
                 </div>
 
                 {/* Playback Mode selection per player */}

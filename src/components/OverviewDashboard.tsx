@@ -799,8 +799,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                           </div>
 
                           {player.assignedProxy ? (
-                            <span className="text-[10px] text-cyan-300 font-mono bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-800/40 truncate max-w-[150px]">
-                              {player.assignedProxy.country?.split(' ')[0] || '🌐'} {player.assignedProxy.host}:{player.assignedProxy.port}
+                            <span className="text-[10px] text-cyan-300 font-mono bg-cyan-950/80 px-2 py-0.5 rounded border border-cyan-800/40 truncate max-w-[175px]">
+                              [{player.assignedProxy.type || 'HTTP'}] {player.assignedProxy.host}:{player.assignedProxy.port}
                             </span>
                           ) : (
                             <span className="text-[10px] text-slate-500 font-mono">Direct Connection</span>
@@ -1246,7 +1246,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     <div className="flex items-center space-x-2 truncate">
                       <span className="font-bold text-slate-800 shrink-0">{p.name}</span>
                       <span className="text-slate-400 truncate">
-                        {p.assignedProxy ? `${p.assignedProxy.country?.split(' ')[0] || ''} ${p.assignedProxy.host}` : 'Direct'}
+                        {p.assignedProxy ? `[${p.assignedProxy.type || 'HTTP'}] ${p.assignedProxy.host}` : 'Direct'}
                       </span>
                     </div>
                     <span className="font-mono text-[11px] font-semibold text-slate-600 tabular-nums shrink-0">
