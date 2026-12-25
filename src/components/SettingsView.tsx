@@ -346,9 +346,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
             <span className="text-slate-400 block mb-1">Chrome Extension</span>
-            <span className="font-bold text-emerald-700">
-              {settings.extensionConnected ? 'Connected (Manifest V3)' : 'Not Connected'}
-            </span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-emerald-700">
+                {settings.extensionConnected ? 'Connected (Manifest V3)' : 'Not Connected'}
+              </span>
+              <a
+                href="/api/extension/download"
+                download="vantage-play-extension.zip"
+                className="text-[11px] font-bold text-blue-600 hover:underline shrink-0"
+              >
+                Download .zip
+              </a>
+            </div>
           </div>
 
           <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">

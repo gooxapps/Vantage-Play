@@ -354,18 +354,32 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
 
       {showExtensionGuide && (
         <div className="bg-blue-50 border border-blue-200 rounded-2xl p-6 text-xs text-blue-900 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="font-bold text-sm flex items-center space-x-2">
               <Info className="w-4 h-4 text-blue-600" />
-              <span>Google Chrome Extension (Manifest V3) Setup Instructions</span>
+              <span>Google Chrome Extension (Manifest V3) Setup &amp; Download</span>
             </h4>
-            <button onClick={() => setShowExtensionGuide(false)} className="text-blue-700 font-bold hover:underline">Close</button>
+            <div className="flex items-center space-x-3">
+              <a
+                href="/api/extension/download"
+                download="vantage-play-extension.zip"
+                className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-3.5 py-1.5 rounded-xl inline-flex items-center space-x-1.5 shadow-xs transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Extension (.zip)</span>
+              </a>
+              <button onClick={() => setShowExtensionGuide(false)} className="text-blue-700 font-bold hover:underline">Close</button>
+            </div>
           </div>
           <ol className="list-decimal list-inside space-y-1.5 text-blue-800 font-medium">
+            <li>Click <strong>Download Extension (.zip)</strong> above and unzip the downloaded <code className="bg-blue-100 px-1.5 py-0.5 rounded font-mono">vantage-play-extension</code> folder.</li>
             <li>Open Google Chrome and navigate to <code className="bg-blue-100 px-1.5 py-0.5 rounded font-mono">chrome://extensions</code>.</li>
             <li>Enable <strong>Developer mode</strong> in the top-right corner.</li>
-            <li>Click <strong>Load unpacked</strong> and select the <code className="bg-blue-100 px-1.5 py-0.5 rounded font-mono">/public/extension</code> folder from your workspace.</li>
+            <li>Click <strong>Load unpacked</strong> and select the extracted <code className="bg-blue-100 px-1.5 py-0.5 rounded font-mono">vantage-play-extension</code> folder.</li>
           </ol>
+          <p className="text-[11px] text-blue-700/90">
+            Note: To run live viewers across separate real proxy IPs from Proxy Manager, use the <strong>Download Launcher</strong> button inside the <strong>Live Stream</strong> tab.
+          </p>
         </div>
       )}
 
