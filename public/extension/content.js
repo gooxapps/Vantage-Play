@@ -2,7 +2,7 @@
 (function () {
   function announceReady() {
     window.postMessage(
-      { source: 'vantage-extension', action: 'pong', status: 'connected', version: '1.1.0' },
+      { source: 'vantage-extension', action: 'pong', status: 'connected', version: '1.2.0' },
       '*'
     );
   }

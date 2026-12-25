@@ -280,7 +280,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
     triggerAction(
       extensionStatus
         ? `Sent ${urls.length} YouTube tab(s) to Chrome Extension.`
-        : `Sent openTabs request (${urls.length} videos). Make sure Extension v1.1.0 is reloaded at chrome://extensions.`
+        : `Sent openTabs request (${urls.length} videos). Download & reload Extension v1.2.0 at chrome://extensions.`
     );
   };
 
@@ -302,7 +302,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
     triggerAction(
       extensionStatus
         ? `Sent ${urls.length} Chrome window(s) to Chrome Extension.`
-        : `Sent openWindows request (${urls.length} videos). Make sure Extension v1.1.0 is reloaded at chrome://extensions.`
+        : `Sent openWindows request (${urls.length} videos). Download & reload Extension v1.2.0 at chrome://extensions.`
     );
   };
 

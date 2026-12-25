@@ -385,6 +385,7 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
   const [expandedViewerId, setExpandedViewerId] = useState<string | null>(null);
   const [isRefreshingStats, setIsRefreshingStats] = useState<boolean>(false);
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
+  const lastUnmuteAttemptRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     if (config.streamUrl && !urlInput) {
@@ -513,8 +514,17 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
           })
         );
 
-        // If stream ended/paused unexpectedly while Keep Watching Real Time is on, keep watching!
-        if ((ytState === 2 || ytState === 0) && config.isActive && config.keepWatchingLive) {
+        // If Chrome Autoplay Policy paused playback right after an unMute attempt, re-mute and keep playing live
+        if (ytState === 2 && config.isActive && config.keepWatchingLive) {
+          const unmutedAt = lastUnmuteAttemptRef.current[targetId] || 0;
+          if (now - unmutedAt < 3000) {
+            delete lastUnmuteAttemptRef.current[targetId];
+            sendToViewer(targetId, 'mute', []);
+            onUpdateViewers(prev => prev.map(v => (v.id === targetId ? { ...v, isMuted: true } : v)));
+          }
+          sendToViewer(targetId, 'setPlaybackRate', [1]);
+          sendToViewer(targetId, 'playVideo', []);
+        } else if (ytState === 0 && config.isActive && config.keepWatchingLive) {
           sendToViewer(targetId, 'setPlaybackRate', [1]);
           sendToViewer(targetId, 'playVideo', []);
         }
@@ -692,12 +702,14 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
 
   const handleMasterMuteToggle = () => {
     const nextMuted = !config.masterMuted;
+    const now = Date.now();
     onUpdateConfig(prev => ({ ...prev, masterMuted: nextMuted }));
     onUpdateViewers(prev => prev.map(v => ({ ...v, isMuted: nextMuted })));
     viewers.forEach(v => {
       if (nextMuted) {
         sendToViewer(v.id, 'mute', []);
       } else {
+        lastUnmuteAttemptRef.current[v.id] = now;
         sendToViewer(v.id, 'unMute', []);
         sendToViewer(v.id, 'setVolume', [Math.max(0, Math.min(100, Math.round(config.masterVolume)))]);
       }
@@ -706,15 +718,18 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
 
   const handleMasterVolumeChange = (vol: number) => {
     const clamped = Math.max(0, Math.min(100, Math.round(vol)));
+    const now = Date.now();
     onUpdateConfig(prev => ({ ...prev, masterVolume: clamped, masterMuted: false }));
     onUpdateViewers(prev => prev.map(v => ({ ...v, volume: clamped, isMuted: false })));
     viewers.forEach(v => {
+      lastUnmuteAttemptRef.current[v.id] = now;
       sendToViewer(v.id, 'unMute', []);
       sendToViewer(v.id, 'setVolume', [clamped]);
     });
   };
 
   const handleViewerMuteToggle = (id: string) => {
+    const now = Date.now();
     onUpdateViewers(prev =>
       prev.map(v => {
         if (v.id !== id) return v;
@@ -722,6 +737,7 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
         if (nextMuted) {
           sendToViewer(id, 'mute', []);
         } else {
+          lastUnmuteAttemptRef.current[id] = now;
           sendToViewer(id, 'unMute', []);
           sendToViewer(id, 'setVolume', [Math.max(0, Math.min(100, Math.round(v.volume)))]);
         }
@@ -732,6 +748,7 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
 
   const handleViewerVolumeChange = (id: string, volume: number) => {
     const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+    lastUnmuteAttemptRef.current[id] = Date.now();
     onUpdateViewers(prev =>
       prev.map(v => (v.id === id ? { ...v, volume: clamped, isMuted: false } : v))
     );
@@ -787,12 +804,36 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
     const count = Math.max(1, Math.min(25, viewers.length || config.concurrentSlots || 5));
     const watchUrl = `https://www.youtube.com/watch?v=${config.videoId}`;
     const urls = Array.from({ length: count }, () => watchUrl);
-    window.postMessage({ source: 'vantage-webapp', action: 'openTabs', urls }, '*');
-    setSuccessMsg(
-      settings.extensionConnected
-        ? `Sent ${count} live Chrome tab(s) to the Vantage Play Extension.`
-        : `Sent openTabs request (${count} tabs). If tabs didn't open, download & reload Extension v1.1.0 in chrome://extensions.`
-    );
+    const reqId = `ext_${Date.now()}`;
+    let acked = false;
+
+    setErrorMsg(null);
+    setSuccessMsg(null);
+
+    const onAck = (event: MessageEvent) => {
+      if (event.source !== window || !event.data || event.data.source !== 'vantage-extension') return;
+      if (event.data.action === 'openTabsResult' && event.data.requestId === reqId) {
+        acked = true;
+        window.removeEventListener('message', onAck);
+        if (event.data.success) {
+          setSuccessMsg(`Opened ${event.data.count || count} live Chrome tab(s) via Extension v1.2.0.`);
+        } else {
+          setErrorMsg(event.data.error || 'Extension could not open Chrome tabs.');
+        }
+      }
+    };
+
+    window.addEventListener('message', onAck);
+    window.postMessage({ source: 'vantage-webapp', action: 'openTabs', urls, requestId: reqId }, '*');
+
+    setTimeout(() => {
+      window.removeEventListener('message', onAck);
+      if (!acked) {
+        setErrorMsg(
+          `Chrome Extension did not respond on ${window.location.host}. Click "Download Extension v1.2.0 (.zip)" below, unzip it, and click Reload in chrome://extensions.`
+        );
+      }
+    }, 900);
   };
 
   const watchingCount = viewers.filter(v => v.status === 'Watching' && !v.proxyBlocked).length;
@@ -995,6 +1036,16 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
             )}
             {config.videoId && (
               <a
+                href="/api/extension/download"
+                download="vantage-play-extension.zip"
+                className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] inline-flex items-center space-x-1 whitespace-nowrap"
+              >
+                <Download className="w-3 h-3" />
+                <span>Extension v1.2.0 (.zip)</span>
+              </a>
+            )}
+            {config.videoId && (
+              <a
                 href={`https://www.youtube.com/watch?v=${config.videoId}`}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -1150,6 +1201,28 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
             </div>
           </div>
 
+          {/* 3. Concurrent Live Viewer Grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+            {viewers.map((viewer, index) => (
+              <LiveIframeCard
+                key={viewer.id}
+                viewer={viewer}
+                videoId={config.videoId!}
+                title={config.title}
+                quality={config.quality}
+                isActive={config.isActive}
+                slotIndex={index}
+                onToggleMute={handleViewerMuteToggle}
+                onVolumeChange={handleViewerVolumeChange}
+                onJumpToLive={handleJumpSingleToLive}
+                onReconnect={handleReconnectViewer}
+                onExpand={setExpandedViewerId}
+                sendToViewer={sendToViewer}
+                applyViewerAudioQuality={applyViewerAudioQuality}
+              />
+            ))}
+          </div>
+
           {/* Desktop Real-IP Multi-Proxy Launcher Card */}
           <div className="bg-[#0b172a] border border-slate-800 rounded-2xl p-4 sm:p-5 text-white shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="flex items-start space-x-3">
@@ -1191,28 +1264,6 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
                 <span>Download Launcher</span>
               </button>
             </div>
-          </div>
-
-          {/* 3. Concurrent Live Viewer Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-            {viewers.map((viewer, index) => (
-              <LiveIframeCard
-                key={viewer.id}
-                viewer={viewer}
-                videoId={config.videoId!}
-                title={config.title}
-                quality={config.quality}
-                isActive={config.isActive}
-                slotIndex={index}
-                onToggleMute={handleViewerMuteToggle}
-                onVolumeChange={handleViewerVolumeChange}
-                onJumpToLive={handleJumpSingleToLive}
-                onReconnect={handleReconnectViewer}
-                onExpand={setExpandedViewerId}
-                sendToViewer={sendToViewer}
-                applyViewerAudioQuality={applyViewerAudioQuality}
-              />
-            ))}
           </div>
         </>
       ) : (

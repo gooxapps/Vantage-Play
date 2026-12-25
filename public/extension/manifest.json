@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Vantage Play Companion",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Companion extension for Vantage Play Multi-Player Control to manage YouTube playback tabs and windows.",
   "permissions": [
     "tabs",
@@ -14,7 +14,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*.run.app/*",
+        "https://*/*",
         "http://localhost/*",
         "http://127.0.0.1/*"
       ],
