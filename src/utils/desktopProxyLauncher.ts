@@ -13,11 +13,13 @@ export function buildDesktopProxyLauncherScript(
   videoUrl: string,
   streamTitle: string,
   proxies: ProxyItem[],
-  maxWindows = 10
+  maxWindows = 10,
+  useExistingProfiles = false
 ): string {
+  const cappedWindows = Math.max(1, Math.min(50, maxWindows));
   const usable: LauncherProxyEntry[] = proxies
     .filter(p => p.host && p.port && p.status !== 'offline')
-    .slice(0, Math.max(1, Math.min(50, maxWindows)))
+    .slice(0, cappedWindows)
     .map((p, i) => ({
       name: `Viewer_${i + 1}`,
       type: (p.type || 'HTTP') as LauncherProxyEntry['type'],
@@ -27,7 +29,7 @@ export function buildDesktopProxyLauncherScript(
       password: p.password || ''
     }));
 
-  const configJson = JSON.stringify({ videoUrl, streamTitle, proxies: usable }, null, 2);
+  const configJson = JSON.stringify({ videoUrl, streamTitle, maxWindows: cappedWindows, useExistingProfiles, proxies: usable }, null, 2);
 
   return `#!/usr/bin/env node
 /**
@@ -67,8 +69,11 @@ function findBrowserExecutable() {
         ]
       : [
           '/usr/bin/google-chrome',
+          '/usr/bin/google-chrome-stable',
+          '/opt/google/chrome/chrome',
           '/usr/bin/chromium',
           '/usr/bin/chromium-browser',
+          '/usr/bin/brave-browser',
           '/usr/bin/microsoft-edge'
         ];
 
@@ -232,9 +237,76 @@ function startLocalProxyBridge(proxy) {
   });
 }
 
+function findSystemChromeUserDataDir() {
+  const platform = process.platform;
+  const candidates =
+    platform === 'win32'
+      ? [
+          path.join(process.env['LOCALAPPDATA'] || '', 'Google\\\\Chrome\\\\User Data'),
+          path.join(process.env['LOCALAPPDATA'] || '', 'Microsoft\\\\Edge\\\\User Data')
+        ]
+      : platform === 'darwin'
+      ? [
+          path.join(os.homedir(), 'Library/Application Support/Google/Chrome'),
+          path.join(os.homedir(), 'Library/Application Support/Microsoft Edge')
+        ]
+      : [
+          path.join(os.homedir(), '.config/google-chrome'),
+          path.join(os.homedir(), '.config/chromium'),
+          path.join(os.homedir(), '.config/google-chrome-beta')
+        ];
+  for (const dir of candidates) {
+    if (dir && fs.existsSync(dir)) return dir;
+  }
+  return null;
+}
+
+function listExistingChromeProfiles(userDataDir) {
+  if (!userDataDir || !fs.existsSync(userDataDir)) return ['Default'];
+  const entries = fs.readdirSync(userDataDir, { withFileTypes: true });
+  const profiles = entries
+    .filter(e => e.isDirectory() && (e.name === 'Default' || /^Profile \\d+$/i.test(e.name)))
+    .map(e => e.name)
+    .sort((a, b) => {
+      if (a === 'Default') return -1;
+      if (b === 'Default') return 1;
+      const numA = parseInt(a.replace(/\\D+/g, ''), 10) || 0;
+      const numB = parseInt(b.replace(/\\D+/g, ''), 10) || 0;
+      return numA - numB;
+    });
+  return profiles.length > 0 ? profiles : ['Default'];
+}
+
 async function main() {
   const browserBin = findBrowserExecutable();
+  const useExisting = Boolean(CONFIG.useExistingProfiles || process.argv.includes('--existing'));
   console.log(\`[Vantage Play] Browser: \${browserBin}\`);
+
+  if (useExisting) {
+    const sysDir = findSystemChromeUserDataDir();
+    const allProfiles = listExistingChromeProfiles(sysDir);
+    const chosen = allProfiles.slice(0, CONFIG.maxWindows || allProfiles.length);
+    console.log(\`[Vantage Play] Opening \${chosen.length} existing logged-in Chrome profile(s) from: \${sysDir || 'default'}\`);
+    for (let i = 0; i < chosen.length; i++) {
+      const prof = chosen[i];
+      console.log(\`  -> [\${i + 1}/\${chosen.length}] Profile "\${prof}" -> \${CONFIG.videoUrl}\`);
+      const child = spawn(
+        browserBin,
+        [
+          \`--profile-directory=\${prof}\`,
+          '--new-window',
+          '--autoplay-policy=no-user-gesture-required',
+          CONFIG.videoUrl
+        ],
+        { stdio: 'ignore', detached: true }
+      );
+      child.unref();
+      await new Promise(r => setTimeout(r, 800));
+    }
+    console.log('\\nAll existing Chrome profiles launched straight to your video! (No pasting required)');
+    return;
+  }
+
   console.log(\`[Vantage Play] Launching \${CONFIG.proxies.length} isolated proxy browser window(s) for \${CONFIG.videoUrl}\`);
 
   if (CONFIG.proxies.length === 0) {
@@ -242,8 +314,9 @@ async function main() {
     process.exit(1);
   }
 
-  const profileRoot = path.join(os.tmpdir(), 'vantage-live-profiles');
+  const profileRoot = path.join(os.homedir(), '.vantage-live-profiles');
   fs.mkdirSync(profileRoot, { recursive: true });
+  console.log(\`[Vantage Play] Persistent Profiles: \${profileRoot}\`);
 
   const relays = [];
   const children = [];
