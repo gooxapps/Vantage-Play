@@ -80,6 +80,9 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
   onRandomizeAllSpeeds
 }) => {
   const [extensionStatus, setExtensionStatus] = useState<boolean>(settings.extensionConnected);
+  React.useEffect(() => {
+    setExtensionStatus(settings.extensionConnected);
+  }, [settings.extensionConnected]);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
@@ -260,29 +263,47 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
   };
 
   const handleOpenTabsInChrome = () => {
-    const urls = players.map(p => {
-      const v = videos.find(vid => vid.id === p.assignedVideoId || vid.videoId === p.assignedVideoId);
-      const rawId = v ? v.videoId : (p.assignedVideoId || '').replace(/^v_/, '');
-      const vidId = rawId || 'dQw4w9WgXcQ';
-      return `https://www.youtube.com/watch?v=${vidId}`;
-    });
+    const urls = players
+      .map(p => {
+        const v = videos.find(vid => vid.id === p.assignedVideoId || vid.videoId === p.assignedVideoId);
+        const rawId = v ? v.videoId : (p.assignedVideoId || '').replace(/^v_/, '');
+        return rawId ? `https://www.youtube.com/watch?v=${rawId}` : null;
+      })
+      .filter(Boolean) as string[];
 
-    if (extensionStatus) {
-      try {
-        window.postMessage({ action: 'openTabs', urls, proxies: players.map(p => p.assignedProxy) }, '*');
-      } catch (e) {}
+    if (urls.length === 0) {
+      triggerAction('No videos assigned yet. Load a channel or video in Channel Library first.');
+      return;
     }
-    triggerAction(`Opened ${urls.length} YouTube video URLs in separate Chrome tabs with assigned proxies`);
+
+    window.postMessage({ source: 'vantage-webapp', action: 'openTabs', urls, proxies: players.map(p => p.assignedProxy) }, '*');
+    triggerAction(
+      extensionStatus
+        ? `Sent ${urls.length} YouTube tab(s) to Chrome Extension.`
+        : `Sent openTabs request (${urls.length} videos). Make sure Extension v1.1.0 is reloaded at chrome://extensions.`
+    );
   };
 
   const handleOpenWindowsInChrome = () => {
-    const urls = players.map(p => {
-      const v = videos.find(vid => vid.id === p.assignedVideoId || vid.videoId === p.assignedVideoId);
-      const rawId = v ? v.videoId : (p.assignedVideoId || '').replace(/^v_/, '');
-      const vidId = rawId || 'dQw4w9WgXcQ';
-      return `https://www.youtube.com/watch?v=${vidId}`;
-    });
-    triggerAction(`Opened ${urls.length} independent Chrome windows with assigned proxies`);
+    const urls = players
+      .map(p => {
+        const v = videos.find(vid => vid.id === p.assignedVideoId || vid.videoId === p.assignedVideoId);
+        const rawId = v ? v.videoId : (p.assignedVideoId || '').replace(/^v_/, '');
+        return rawId ? `https://www.youtube.com/watch?v=${rawId}` : null;
+      })
+      .filter(Boolean) as string[];
+
+    if (urls.length === 0) {
+      triggerAction('No videos assigned yet. Load a channel or video in Channel Library first.');
+      return;
+    }
+
+    window.postMessage({ source: 'vantage-webapp', action: 'openWindows', urls, proxies: players.map(p => p.assignedProxy) }, '*');
+    triggerAction(
+      extensionStatus
+        ? `Sent ${urls.length} Chrome window(s) to Chrome Extension.`
+        : `Sent openWindows request (${urls.length} videos). Make sure Extension v1.1.0 is reloaded at chrome://extensions.`
+    );
   };
 
   // Helper to extract clean youtube ID

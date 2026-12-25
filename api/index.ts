@@ -831,7 +831,7 @@ export function createApiApp() {
   app.get('/api/extension/download', (_req, res) => {
     try {
       const extDir = path.resolve(process.cwd(), 'public', 'extension');
-      const fileNames = ['manifest.json', 'background.js', 'popup.html'].filter(name =>
+      const fileNames = ['manifest.json', 'background.js', 'content.js', 'popup.html'].filter(name =>
         fs.existsSync(path.join(extDir, name))
       );
       if (fileNames.length === 0) {

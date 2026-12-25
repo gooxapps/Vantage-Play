@@ -782,6 +782,19 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
     }
   };
 
+  const handleOpenLiveTabsViaExtension = () => {
+    if (!config.videoId) return;
+    const count = Math.max(1, Math.min(25, viewers.length || config.concurrentSlots || 5));
+    const watchUrl = `https://www.youtube.com/watch?v=${config.videoId}`;
+    const urls = Array.from({ length: count }, () => watchUrl);
+    window.postMessage({ source: 'vantage-webapp', action: 'openTabs', urls }, '*');
+    setSuccessMsg(
+      settings.extensionConnected
+        ? `Sent ${count} live Chrome tab(s) to the Vantage Play Extension.`
+        : `Sent openTabs request (${count} tabs). If tabs didn't open, download & reload Extension v1.1.0 in chrome://extensions.`
+    );
+  };
+
   const watchingCount = viewers.filter(v => v.status === 'Watching' && !v.proxyBlocked).length;
   const bufferingCount = viewers.filter(v => v.status === 'Buffering').length;
   const totalLiveWatchSeconds = viewers.reduce((acc, v) => acc + (v.watchSeconds || 0), 0);
@@ -969,6 +982,15 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
                 className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] whitespace-nowrap"
               >
                 Enable 5% Audio
+              </button>
+            )}
+            {config.videoId && (
+              <button
+                type="button"
+                onClick={handleOpenLiveTabsViaExtension}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] whitespace-nowrap"
+              >
+                Open Chrome Tabs
               </button>
             )}
             {config.videoId && (

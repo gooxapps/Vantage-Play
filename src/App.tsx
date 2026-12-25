@@ -444,6 +444,27 @@ export default function App() {
     try { localStorage.setItem(STORAGE_KEYS.liveViewers, JSON.stringify(liveViewers)); } catch {}
   }, [liveViewers]);
 
+  // Listen for Vantage Play Companion Chrome Extension pong/acks
+  useEffect(() => {
+    const onExtensionMsg = (event: MessageEvent) => {
+      if (event.source !== window || !event.data || event.data.source !== 'vantage-extension') return;
+      if (event.data.action === 'pong' || event.data.status === 'connected') {
+        setSettings(prev => (prev.extensionConnected ? prev : { ...prev, extensionConnected: true }));
+      }
+    };
+    window.addEventListener('message', onExtensionMsg);
+    window.postMessage({ source: 'vantage-webapp', action: 'ping' }, '*');
+    const probeTimer = setInterval(() => {
+      if (!settingsRef.current.extensionConnected) {
+        window.postMessage({ source: 'vantage-webapp', action: 'ping' }, '*');
+      }
+    }, 5000);
+    return () => {
+      window.removeEventListener('message', onExtensionMsg);
+      clearInterval(probeTimer);
+    };
+  }, []);
+
   // Keep Live Stream viewer proxy assignments synchronized when proxies change
   useEffect(() => {
     const validById = new Map(proxies.map(pr => [pr.id, pr]));
@@ -1700,6 +1721,30 @@ export default function App() {
       : blockedCount > 0
       ? `Started ${startedCount} player(s). Skipped ${blockedCount} player(s) without an active proxy/VPN.`
       : `Playback session started in ${settings.playbackMode} mode across ${startedCount} player slot(s).`;
+
+    if (
+      startedCount > 0 &&
+      (settings.playbackMode === 'Chrome Tabs' || settings.playbackMode === 'Separate Chrome Windows')
+    ) {
+      const urls = playersRef.current
+        .filter(p => !(enforceProxy && !hasActiveProxyOrVpn(p)))
+        .map(p => {
+          const v = videos.find(vid => vid.id === p.assignedVideoId || vid.videoId === p.assignedVideoId);
+          const cleanId = v ? v.videoId : (p.assignedVideoId || '').replace(/^v_/, '');
+          return cleanId ? `https://www.youtube.com/watch?v=${cleanId}` : null;
+        })
+        .filter(Boolean) as string[];
+      if (urls.length > 0) {
+        window.postMessage(
+          {
+            source: 'vantage-webapp',
+            action: settings.playbackMode === 'Chrome Tabs' ? 'openTabs' : 'openWindows',
+            urls
+          },
+          '*'
+        );
+      }
+    }
 
     const newEvent: RecentEvent = {
       id: nextUid('e'),
