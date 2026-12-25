@@ -1,5 +1,6 @@
 import express from 'express';
 import net from 'net';
+import tls from 'tls';
 
 function parseYouTubeChannelQuery(input: string): string {
   let cleaned = input.trim();
@@ -46,10 +47,179 @@ function parseYouTubeChannelQuery(input: string): string {
   return cleaned.startsWith('@') || cleaned.startsWith('UC') ? cleaned : `@${cleaned}`;
 }
 
-async function testProxySingle(host: string, portStr: string | number) {
+type DetectedProxyType = 'HTTP' | 'HTTPS' | 'SOCKS4' | 'SOCKS5';
+
+async function probeSocks5(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (!done) {
+        done = true;
+        socket.destroy();
+        resolve(ok);
+      }
+    };
+    socket.setTimeout(1400);
+    socket.on('connect', () => {
+      // Greeting: VER=5, NMETHODS=2, NO_AUTH=0, USERPASS=2
+      socket.write(Buffer.from([0x05, 0x02, 0x00, 0x02]));
+    });
+    socket.on('data', (chunk) => {
+      finish(chunk.length >= 2 && chunk[0] === 0x05);
+    });
+    socket.on('timeout', () => finish(false));
+    socket.on('error', () => finish(false));
+    socket.on('close', () => finish(false));
+    try {
+      socket.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function probeSocks4(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (!done) {
+        done = true;
+        socket.destroy();
+        resolve(ok);
+      }
+    };
+    socket.setTimeout(1400);
+    socket.on('connect', () => {
+      // SOCKS4 CONNECT probe to 1.1.1.1:80
+      socket.write(Buffer.from([0x04, 0x01, 0x00, 0x50, 0x01, 0x01, 0x01, 0x01, 0x00]));
+    });
+    socket.on('data', (chunk) => {
+      finish(chunk.length >= 2 && chunk[0] === 0x00 && chunk[1] >= 0x5a && chunk[1] <= 0x5d);
+    });
+    socket.on('timeout', () => finish(false));
+    socket.on('error', () => finish(false));
+    socket.on('close', () => finish(false));
+    try {
+      socket.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function probePlainHttp(host: string, port: number, username?: string, password?: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (!done) {
+        done = true;
+        socket.destroy();
+        resolve(ok);
+      }
+    };
+    socket.setTimeout(1500);
+    socket.on('connect', () => {
+      let req = 'CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n';
+      if (username) {
+        const creds = Buffer.from(`${username}:${password || ''}`).toString('base64');
+        req += `Proxy-Authorization: Basic ${creds}\r\n`;
+      }
+      req += '\r\n';
+      socket.write(req);
+    });
+    socket.on('data', (chunk) => {
+      const text = chunk.toString('utf8', 0, Math.min(chunk.length, 32));
+      finish(/^HTTP\/1\.[01]\s+\d{3}/i.test(text) || /^HTTP\/2\s+/i.test(text));
+    });
+    socket.on('timeout', () => finish(false));
+    socket.on('error', () => finish(false));
+    socket.on('close', () => finish(false));
+    try {
+      socket.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function probeHttpsTls(host: string, port: number, username?: string, password?: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    let socket: tls.TLSSocket | null = null;
+    const finish = (ok: boolean) => {
+      if (!done) {
+        done = true;
+        try { socket?.destroy(); } catch {}
+        resolve(ok);
+      }
+    };
+    try {
+      socket = tls.connect({ host, port, rejectUnauthorized: false, servername: host }, () => {
+        let req = 'CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n';
+        if (username) {
+          const creds = Buffer.from(`${username}:${password || ''}`).toString('base64');
+          req += `Proxy-Authorization: Basic ${creds}\r\n`;
+        }
+        req += '\r\n';
+        socket?.write(req);
+      });
+      socket.setTimeout(1600);
+      socket.on('data', (chunk) => {
+        const text = chunk.toString('utf8', 0, Math.min(chunk.length, 32));
+        finish(/^HTTP\/1\.[01]\s+\d{3}/i.test(text) || /^HTTP\/2\s+/i.test(text));
+      });
+      socket.on('timeout', () => finish(false));
+      socket.on('error', () => finish(false));
+      socket.on('close', () => finish(false));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function inferProxyTypeFromPort(port: number): DetectedProxyType {
+  if ([1080, 1081, 9050, 9150, 10808, 10809].includes(port)) return 'SOCKS5';
+  if ([4145, 4153].includes(port)) return 'SOCKS4';
+  if ([443, 8443].includes(port)) return 'HTTPS';
+  return 'HTTP';
+}
+
+async function detectProxyProtocol(
+  host: string,
+  port: number,
+  username?: string,
+  password?: string
+): Promise<{ detectedType: DetectedProxyType; detectionMethod: 'handshake' | 'port-hint' }> {
+  const [isHttp, isHttps, isSocks5, isSocks4] = await Promise.all([
+    probePlainHttp(host, port, username, password),
+    probeHttpsTls(host, port, username, password),
+    probeSocks5(host, port),
+    probeSocks4(host, port)
+  ]);
+
+  if (isHttps && !isHttp) return { detectedType: 'HTTPS', detectionMethod: 'handshake' };
+  if (isSocks5 && !isHttp) return { detectedType: 'SOCKS5', detectionMethod: 'handshake' };
+  if (isSocks4 && !isHttp && !isSocks5) return { detectedType: 'SOCKS4', detectionMethod: 'handshake' };
+  if (isHttp && isSocks5) {
+    // Dual-protocol proxy: prefer SOCKS5 on known SOCKS ports, otherwise HTTP
+    const portHint = inferProxyTypeFromPort(port);
+    return { detectedType: portHint === 'SOCKS5' ? 'SOCKS5' : 'HTTP', detectionMethod: 'handshake' };
+  }
+  if (isHttp) return { detectedType: 'HTTP', detectionMethod: 'handshake' };
+  if (isHttps) return { detectedType: 'HTTPS', detectionMethod: 'handshake' };
+  if (isSocks5) return { detectedType: 'SOCKS5', detectionMethod: 'handshake' };
+  if (isSocks4) return { detectedType: 'SOCKS4', detectionMethod: 'handshake' };
+
+  return { detectedType: inferProxyTypeFromPort(port), detectionMethod: 'port-hint' };
+}
+
+async function testProxySingle(host: string, portStr: string | number, username?: string, password?: string) {
   const port = typeof portStr === 'number' ? portStr : parseInt(portStr, 10);
   if (isNaN(port) || port < 1 || port > 65535) {
-    return { online: false, latencyMs: 0, error: 'Invalid port' };
+    return { online: false, latencyMs: 0, error: 'Invalid port', detectedType: 'HTTP' as DetectedProxyType, detectionMethod: 'port-hint' as const };
   }
 
   const startTime = Date.now();
@@ -97,6 +267,10 @@ async function testProxySingle(host: string, portStr: string | number) {
 
   const connResult = await socketCheck;
 
+  const protocolPromise = connResult.online
+    ? detectProxyProtocol(host, port, username, password)
+    : Promise.resolve({ detectedType: inferProxyTypeFromPort(port), detectionMethod: 'port-hint' as const });
+
   let geo = {
     country: 'United States',
     countryCode: 'US',
@@ -126,12 +300,16 @@ async function testProxySingle(host: string, portStr: string | number) {
     else if (host.startsWith('64.137.')) geo = { country: 'United States', countryCode: 'US', city: 'Miami', isp: 'Webshare US' };
   }
 
+  const protocolInfo = await protocolPromise;
+
   return {
     host,
     port,
     online: connResult.online,
     latencyMs: connResult.latencyMs,
     error: connResult.error,
+    detectedType: protocolInfo.detectedType,
+    detectionMethod: protocolInfo.detectionMethod,
     country: geo.country,
     countryCode: geo.countryCode,
     city: geo.city,
@@ -386,12 +564,12 @@ export function createApiApp() {
   });
 
   app.post('/api/proxy/check', async (req, res) => {
-    const { host, port } = req.body || {};
+    const { host, port, username, password } = req.body || {};
     if (!host || !port) {
       return res.status(400).json({ error: 'Host and port are required.' });
     }
     try {
-      const result = await testProxySingle(host, port);
+      const result = await testProxySingle(host, port, username, password);
       res.json(result);
     } catch (e: any) {
       res.status(500).json({ error: e.message || 'Failed to check proxy' });
@@ -410,7 +588,7 @@ export function createApiApp() {
       for (let i = 0; i < proxies.length; i += batchSize) {
         const chunk = proxies.slice(i, i + batchSize);
         const chunkResults = await Promise.all(
-          chunk.map(async (p: any) => testProxySingle(p.host, p.port))
+          chunk.map(async (p: any) => testProxySingle(p.host, p.port, p.username, p.password))
         );
         results.push(...chunkResults);
       }

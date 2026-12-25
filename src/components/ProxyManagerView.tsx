@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import { 
   Globe, 
   Upload, 
@@ -12,12 +12,13 @@ import {
   Server, 
   ArrowRight,
   Plus,
-  Activity,
   Layers,
   Download,
   Wifi,
   Unplug,
-  Link2
+  Link2,
+  ShieldCheck,
+  Square
 } from 'lucide-react';
 import { AppSettings, Player, ProxyItem, ProxyHealthStatus, ProxyType } from '../types';
 import { nextUid } from '../utils/uid';
@@ -58,48 +59,339 @@ function getFlagEmoji(countryCode: string) {
   return String.fromCodePoint(...codePoints);
 }
 
-export function parseProxyLines(rawText: string, defaultType: ProxyType = 'HTTP'): ProxyItem[] {
-  const lines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
-  return lines.map((rawLine) => {
-    let line = rawLine;
-    let detectedType: ProxyType = defaultType;
+function normalizeProtocolName(token: string): ProxyType | null {
+  const upper = token.trim().toUpperCase();
+  if (upper === 'HTTP') return 'HTTP';
+  if (upper === 'HTTPS' || upper === 'SSL' || upper === 'TLS') return 'HTTPS';
+  if (upper === 'SOCKS4' || upper === 'SOCKS4A') return 'SOCKS4';
+  if (upper === 'SOCKS5' || upper === 'SOCKS5H' || upper === 'SOCKS') return 'SOCKS5';
+  return null;
+}
 
-    // Support scheme prefixes like https://host:port or socks5://user:pass@host:port
-    const schemeMatch = line.match(/^(https?|socks4|socks5):\/\//i);
-    if (schemeMatch) {
-      detectedType = schemeMatch[1].toUpperCase() as ProxyType;
-      line = line.slice(schemeMatch[0].length);
+export function extractExplicitProxyType(rawLine: string): { explicitType: ProxyType | null; cleanedLine: string } {
+  let line = rawLine.trim();
+  let explicitType: ProxyType | null = null;
+
+  // 1. URL scheme: http://, https://, socks4://, socks4a://, socks5://, socks5h://
+  const schemeMatch = line.match(/^(https?|socks4a?|socks5h?):\/\//i);
+  if (schemeMatch) {
+    explicitType = normalizeProtocolName(schemeMatch[1]);
+    line = line.slice(schemeMatch[0].length).trim();
+  }
+
+  // 2. Trailing or inline bracket/hash/pipe tags e.g. [SOCKS5], (HTTPS), #SOCKS4, |HTTP
+  if (!explicitType) {
+    const tagMatch = line.match(/(?:\s*[\[\(#|]\s*(https?|socks4a?|socks5h?)\s*[\]\)]?\s*$)/i);
+    if (tagMatch) {
+      explicitType = normalizeProtocolName(tagMatch[1]);
+      line = line.slice(0, tagMatch.index).trim();
+    }
+  }
+
+  // 3. Space/comma separated leading or trailing protocol word e.g. "socks5 1.2.3.4:1080" or "1.2.3.4:1080 socks5"
+  if (!explicitType) {
+    const leadWord = line.match(/^(https?|socks4a?|socks5h?)[\s,;]+(.+)$/i);
+    if (leadWord) {
+      explicitType = normalizeProtocolName(leadWord[1]);
+      line = leadWord[2].trim();
+    } else {
+      const trailWord = line.match(/^(.+?)[\s,;]+(https?|socks4a?|socks5h?)$/i);
+      if (trailWord) {
+        explicitType = normalizeProtocolName(trailWord[2]);
+        line = trailWord[1].trim();
+      }
+    }
+  }
+
+  // 4. Colon-prefixed type e.g. SOCKS5:host:port
+  if (!explicitType) {
+    const colonLead = line.match(/^(https?|socks4a?|socks5h?):(.+)$/i);
+    if (colonLead) {
+      explicitType = normalizeProtocolName(colonLead[1]);
+      line = colonLead[2].trim();
+    }
+  }
+
+  return { explicitType, cleanedLine: line };
+}
+
+export function inferProxyTypeFromPort(portStr: string): ProxyType {
+  const port = parseInt(portStr, 10);
+  if ([1080, 1081, 9050, 9150, 10808, 10809].includes(port)) return 'SOCKS5';
+  if ([4145, 4153].includes(port)) return 'SOCKS4';
+  if ([443, 8443].includes(port)) return 'HTTPS';
+  return 'HTTP';
+}
+
+const regionDisplayNames =
+  typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function'
+    ? new Intl.DisplayNames(['en'], { type: 'region' })
+    : null;
+
+function resolveGeoInfo(rawCountry?: string, rawCountryCode?: string, rawCity?: string, fallbackHost = '') {
+  const fallback = detectLocationFallback(fallbackHost);
+  let code = (rawCountryCode || '').trim().toUpperCase();
+  let countryName = (rawCountry || '').trim();
+
+  if (!code && countryName.length === 2 && /^[A-Z]{2}$/i.test(countryName)) {
+    code = countryName.toUpperCase();
+    countryName = '';
+  }
+
+  if (code && code !== 'ZZ' && !countryName && regionDisplayNames) {
+    try {
+      countryName = regionDisplayNames.of(code) || code;
+    } catch {
+      countryName = code;
+    }
+  }
+
+  if (code === 'ZZ') {
+    code = '';
+    if (!countryName) countryName = 'Unknown Region';
+  }
+
+  const cityClean = rawCity && rawCity.trim().toLowerCase() !== 'unknown' ? rawCity.trim() : '';
+
+  return {
+    countryCode: code || fallback.countryCode,
+    country: countryName || (code || fallback.country),
+    city: cityClean || (countryName || fallback.city)
+  };
+}
+
+function jsonEntryToProxyItem(entry: any, defaultType: ProxyType | 'AUTO'): ProxyItem | null {
+  if (!entry || typeof entry !== 'object') return null;
+
+  let host = String(entry.ip || entry.host || entry.address || '').trim();
+  let port = entry.port !== undefined && entry.port !== null ? String(entry.port).trim() : '';
+  let username = entry.username || entry.user ? String(entry.username || entry.user).trim() : undefined;
+  let password = entry.password || entry.pass ? String(entry.password || entry.pass).trim() : undefined;
+  let explicitType: ProxyType | null = null;
+
+  if (typeof entry.protocol === 'string') {
+    explicitType = normalizeProtocolName(entry.protocol);
+  } else if (typeof entry.type === 'string') {
+    explicitType = normalizeProtocolName(entry.type);
+  } else if (typeof entry.scheme === 'string') {
+    explicitType = normalizeProtocolName(entry.scheme);
+  }
+
+  const rawProxyStr = typeof entry.proxy === 'string' ? entry.proxy.trim() : typeof entry.url === 'string' ? entry.url.trim() : '';
+  if (rawProxyStr) {
+    const parsedPrefix = extractExplicitProxyType(rawProxyStr);
+    if (!explicitType && parsedPrefix.explicitType) {
+      explicitType = parsedPrefix.explicitType;
+    }
+    const addr = parsedPrefix.cleanedLine;
+    if (addr.includes('@')) {
+      const atIdx = addr.lastIndexOf('@');
+      const authPart = addr.slice(0, atIdx);
+      const addrPart = addr.slice(atIdx + 1);
+      const [u, ...pwRest] = authPart.split(':');
+      const [h, pt] = addrPart.split(':');
+      if (!username && u) username = u.trim();
+      if (!password && pwRest.length > 0) password = pwRest.join(':').trim();
+      if (!host && h) host = h.trim();
+      if (!port && pt) port = pt.trim();
+    } else {
+      const parts = addr.split(':');
+      if (!host && parts[0]) host = parts[0].trim();
+      if (!port && parts[1]) port = parts[1].trim();
+      if (!username && parts[2]) username = parts[2].trim();
+      if (!password && parts[3]) password = parts[3].trim();
+    }
+  }
+
+  // Only upgrade HTTP -> HTTPS via boolean `https: true` when not already SOCKS4/SOCKS5
+  if (entry.https === true && (!explicitType || explicitType === 'HTTP')) {
+    explicitType = 'HTTPS';
+  }
+
+  if (!host || !port || isNaN(parseInt(port, 10))) {
+    return null;
+  }
+
+  const resolvedType: ProxyType = explicitType
+    ? explicitType
+    : defaultType === 'AUTO'
+      ? inferProxyTypeFromPort(port)
+      : defaultType;
+
+  const geoSource = entry.geolocation || entry.geo || entry.location || {};
+  const rawCountry = typeof geoSource.country === 'string' ? geoSource.country : typeof entry.country === 'string' ? entry.country : undefined;
+  const rawCountryCode =
+    typeof geoSource.countryCode === 'string'
+      ? geoSource.countryCode
+      : typeof geoSource.country_code === 'string'
+        ? geoSource.country_code
+        : typeof entry.countryCode === 'string'
+          ? entry.countryCode
+          : typeof entry.country_code === 'string'
+            ? entry.country_code
+            : undefined;
+  const rawCity = typeof geoSource.city === 'string' ? geoSource.city : typeof entry.city === 'string' ? entry.city : undefined;
+
+  const geo = resolveGeoInfo(rawCountry, rawCountryCode, rawCity, host);
+  const canonicalRaw =
+    rawProxyStr && extractExplicitProxyType(rawProxyStr).explicitType
+      ? rawProxyStr
+      : `${resolvedType.toLowerCase()}://${username ? `${username}:${password || ''}@` : ''}${host}:${port}`;
+
+  return {
+    id: nextUid('proxy'),
+    raw: canonicalRaw,
+    type: resolvedType,
+    host,
+    port,
+    username,
+    password,
+    city: geo.city,
+    country: geo.country,
+    countryCode: geo.countryCode,
+    location: geo.city,
+    isp: typeof entry.isp === 'string' ? entry.isp : typeof geoSource.isp === 'string' ? geoSource.isp : undefined,
+    status: 'unchecked' as ProxyHealthStatus
+  };
+}
+
+function tryParseJsonProxies(rawText: string, defaultType: ProxyType | 'AUTO'): ProxyItem[] | null {
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('[') && !trimmed.startsWith('{')) {
+    return null;
+  }
+
+  const collectFromParsed = (data: any): ProxyItem[] => {
+    const arr = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.proxies)
+        ? data.proxies
+        : Array.isArray(data?.data)
+          ? data.data
+          : Array.isArray(data?.results)
+            ? data.results
+            : Array.isArray(data?.items)
+              ? data.items
+              : Array.isArray(data?.list)
+                ? data.list
+                : data && typeof data === 'object'
+                  ? [data]
+                  : [];
+
+    return arr
+      .map((item: any) => jsonEntryToProxyItem(item, defaultType))
+      .filter((item: ProxyItem | null): item is ProxyItem => item !== null);
+  };
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    const items = collectFromParsed(parsed);
+    if (items.length > 0) return items;
+  } catch {
+    // Fallback for truncated JSON arrays or NDJSON (one JSON object per line)
+    const items: ProxyItem[] = [];
+    const objMatches = trimmed.match(/\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g);
+    if (objMatches && objMatches.length > 0) {
+      for (const block of objMatches) {
+        try {
+          const obj = JSON.parse(block);
+          const item = jsonEntryToProxyItem(obj, defaultType);
+          if (item) items.push(item);
+        } catch {
+          // skip invalid fragment
+        }
+      }
+      if (items.length > 0) return items;
+    }
+  }
+
+  return null;
+}
+
+export function parseProxyLines(rawText: string, defaultType: ProxyType | 'AUTO' = 'AUTO'): ProxyItem[] {
+  // 1. Check JSON array/object formats first (e.g. [{ proxy: "socks4://...", protocol: "socks4", ip, port, geolocation }])
+  const jsonItems = tryParseJsonProxies(rawText, defaultType);
+  if (jsonItems && jsonItems.length > 0) {
+    return jsonItems;
+  }
+
+  // 2. Fallback to line-by-line text formats
+  const lines = rawText
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
+
+  const results: ProxyItem[] = [];
+
+  for (const rawLine of lines) {
+    // Support individual NDJSON line inside mixed text
+    if (rawLine.startsWith('{') && rawLine.endsWith('}')) {
+      try {
+        const objItem = jsonEntryToProxyItem(JSON.parse(rawLine), defaultType);
+        if (objItem) {
+          results.push(objItem);
+          continue;
+        }
+      } catch {
+        // continue as normal text
+      }
     }
 
-    let host = '127.0.0.1';
+    const { explicitType, cleanedLine } = extractExplicitProxyType(rawLine);
+    const line = cleanedLine;
+
+    let host = '';
     let port = '8080';
     let username: string | undefined;
     let password: string | undefined;
 
     if (line.includes('@')) {
-      const [authPart, addrPart] = line.split('@');
-      const [u, pw] = authPart.split(':');
-      const [h, pt] = addrPart.split(':');
-      username = u?.trim() || undefined;
-      password = pw?.trim() || undefined;
-      host = h?.trim() || host;
-      port = pt?.trim() || port;
+      const atIdx = line.lastIndexOf('@');
+      const authPart = line.slice(0, atIdx);
+      const addrPart = line.slice(atIdx + 1);
+      const authPieces = authPart.split(':');
+      const addrPieces = addrPart.split(':');
+      username = authPieces[0]?.trim() || undefined;
+      password = authPieces.slice(1).join(':').trim() || undefined;
+      host = addrPieces[0]?.trim() || '';
+      port = addrPieces[1]?.trim() || port;
+    } else if (line.includes(',') || /\s+/.test(line)) {
+      // Support CSV or space-delimited: host,port,user,pass or host:port user:pass
+      const tokens = line.split(/[\s,;]+/).filter(Boolean);
+      if (tokens[0] && tokens[0].includes(':') && tokens.length === 2 && tokens[1].includes(':')) {
+        const [h, pt] = tokens[0].split(':');
+        const [u, pw] = tokens[1].split(':');
+        host = h?.trim() || '';
+        port = pt?.trim() || port;
+        username = u?.trim() || undefined;
+        password = pw?.trim() || undefined;
+      } else {
+        host = tokens[0]?.trim() || '';
+        port = tokens[1]?.trim() || port;
+        username = tokens[2]?.trim() || undefined;
+        password = tokens[3]?.trim() || undefined;
+      }
     } else {
       const parts = line.split(':');
-      // Support optional type prefix e.g. SOCKS5:host:port
-      if (parts[0] && PROXY_TYPES.includes(parts[0].trim().toUpperCase() as ProxyType)) {
-        detectedType = parts[0].trim().toUpperCase() as ProxyType;
-        parts.shift();
-      }
-      host = parts[0] ? parts[0].trim() : host;
+      host = parts[0] ? parts[0].trim() : '';
       port = parts[1] ? parts[1].trim() : port;
       username = parts[2] ? parts[2].trim() : undefined;
       password = parts[3] ? parts[3].trim() : undefined;
     }
 
+    if (!host || !port || isNaN(parseInt(port, 10))) {
+      continue;
+    }
+
+    const detectedType: ProxyType = explicitType
+      ? explicitType
+      : defaultType === 'AUTO'
+        ? inferProxyTypeFromPort(port)
+        : defaultType;
+
     const geo = detectLocationFallback(host);
 
-    return {
+    results.push({
       id: nextUid('proxy'),
       raw: rawLine,
       type: detectedType,
@@ -112,8 +404,10 @@ export function parseProxyLines(rawText: string, defaultType: ProxyType = 'HTTP'
       countryCode: geo.countryCode,
       location: geo.city,
       status: 'unchecked' as ProxyHealthStatus
-    };
-  });
+    });
+  }
+
+  return results;
 }
 
 export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
@@ -127,7 +421,7 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
 }) => {
   const [pasteText, setPasteText] = useState('');
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
-  const [importProxyType, setImportProxyType] = useState<ProxyType>('HTTP');
+  const [importProxyType, setImportProxyType] = useState<ProxyType | 'AUTO'>('AUTO');
   const [selectedAttachType, setSelectedAttachType] = useState<ProxyType | 'ALL'>(settings?.preferredProxyType || 'ALL');
   const [filterTab, setFilterTab] = useState<'all' | 'online' | 'offline' | 'assigned'>('all');
   const [typeFilter, setTypeFilter] = useState<ProxyType | 'ALL'>('ALL');
@@ -137,7 +431,23 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [isValidatingAll, setIsValidatingAll] = useState(false);
   const [validatingProgress, setValidatingProgress] = useState<{ current: number; total: number } | null>(null);
+  const cancelProbeRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const pastePreviewSummary = useMemo(() => {
+    if (!pasteText.trim()) return null;
+    const preview = parseProxyLines(pasteText, importProxyType);
+    if (preview.length === 0) return { count: 0, text: 'No valid proxy entries recognized yet.' };
+    const summary = PROXY_TYPES
+      .map(t => ({ t, n: preview.filter(p => p.type === t).length }))
+      .filter(x => x.n > 0)
+      .map(x => `${x.n} ${x.t}`)
+      .join(', ');
+    return {
+      count: preview.length,
+      text: `Detected (${preview.length}): ${summary}${importProxyType === 'AUTO' ? ' + live check' : ''}`
+    };
+  }, [pasteText, importProxyType]);
 
   const notify = (msg: string) => {
     setErrorMessage(null);
@@ -243,38 +553,150 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
     notify(`Removed ${removedCount} ${typeToRemove} ${removedCount === 1 ? 'proxy' : 'proxies'}. Remaining pool: ${remaining.length}.`);
   };
 
+  // Run live protocol + health probing on a subset (or all) proxies
+  const probeAndUpdateProxies = async (
+    basePool: ProxyItem[],
+    targetIds: string[],
+    options: { forceHandshakeType?: boolean; summaryPrefix?: string } = {}
+  ) => {
+    const targetSet = new Set(targetIds);
+    const targets = basePool.filter(p => targetSet.has(p.id));
+    if (targets.length === 0) return;
+
+    cancelProbeRef.current = false;
+    setIsValidatingAll(true);
+    setValidatingProgress({ current: 0, total: targets.length });
+    onUpdateProxies(basePool.map(p => (targetSet.has(p.id) ? { ...p, status: 'checking' } : p)));
+
+    let verifiedList = [...basePool];
+    const batchSize = 10;
+
+    for (let i = 0; i < targets.length; i += batchSize) {
+      if (cancelProbeRef.current) break;
+
+      const chunk = targets.slice(i, i + batchSize);
+      setValidatingProgress({ current: Math.min(i + batchSize, targets.length), total: targets.length });
+
+      try {
+        const res = await fetch('/api/proxy/batch-check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ proxies: chunk })
+        });
+        const data = await res.json();
+
+        if (data.results && Array.isArray(data.results)) {
+          data.results.forEach((r: any) => {
+            verifiedList = verifiedList.map(item => {
+              if (!targetSet.has(item.id)) return item;
+              if (item.host === r.host && item.port === String(r.port)) {
+                const { explicitType } = extractExplicitProxyType(item.raw || '');
+                const shouldUpdateType =
+                  Boolean(r.detectedType) &&
+                  (options.forceHandshakeType
+                    ? r.detectionMethod === 'handshake' || !explicitType
+                    : !explicitType && (r.detectionMethod === 'handshake' || r.online));
+
+                return {
+                  ...item,
+                  type: (shouldUpdateType ? r.detectedType : item.type) as ProxyType,
+                  status: (r.online ? 'online' : 'offline') as ProxyHealthStatus,
+                  latencyMs: r.latencyMs,
+                  country: item.country && item.country !== 'United States' ? item.country : r.country || item.country,
+                  countryCode: item.countryCode && item.countryCode !== 'US' ? item.countryCode : r.countryCode || item.countryCode,
+                  city: item.city && item.city !== 'General' ? item.city : r.city || item.city,
+                  isp: r.isp || item.isp,
+                  lastChecked: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+                  error: r.error
+                };
+              }
+              return item;
+            });
+          });
+
+          // Live incremental update so table refreshes smoothly during large imports
+          onUpdateProxies(verifiedList);
+        }
+      } catch (e) {
+        console.error('Batch validation/detection error:', e);
+      }
+    }
+
+    // Reset any unchecked remaining items if stopped early
+    if (cancelProbeRef.current) {
+      verifiedList = verifiedList.map(item =>
+        targetSet.has(item.id) && item.status === 'checking'
+          ? { ...item, status: 'unchecked' as ProxyHealthStatus }
+          : item
+      );
+    }
+
+    assignAndSaveProxies(verifiedList, selectedAttachType);
+    setIsValidatingAll(false);
+    setValidatingProgress(null);
+
+    const probedItems = verifiedList.filter(p => targetSet.has(p.id));
+    const onlineCount = probedItems.filter(p => p.status === 'online').length;
+    const typeSummary = PROXY_TYPES
+      .map(t => ({ t, count: probedItems.filter(p => (p.type || 'HTTP') === t).length }))
+      .filter(x => x.count > 0)
+      .map(x => `${x.count} ${x.t}`)
+      .join(', ');
+
+    notify(
+      `${cancelProbeRef.current ? 'Stopped early — ' : ''}${options.summaryPrefix ? `${options.summaryPrefix} — ` : ''}Detected types: ${typeSummary || 'none'} (${onlineCount}/${probedItems.length} online).`
+    );
+  };
+
   // Helper to merge proxies (append or replace) with de-duplication
   const handleMergeProxies = (newItems: ProxyItem[]) => {
     if (newItems.length === 0) return;
 
     let merged: ProxyItem[] = [];
+    let addedIds: string[] = [];
+
     if (importMode === 'replace') {
       merged = newItems;
+      addedIds = newItems.map(i => i.id);
     } else {
-      const existingKeys = new Set(proxies.map(p => `${p.type || 'HTTP'}:${p.host}:${p.port}`));
-      const fresh = newItems.filter(p => !existingKeys.has(`${p.type || 'HTTP'}:${p.host}:${p.port}`));
+      const existingKeys = new Set(proxies.map(p => `${p.host}:${p.port}:${p.username || ''}`));
+      const fresh = newItems.filter(p => !existingKeys.has(`${p.host}:${p.port}:${p.username || ''}`));
       merged = [...proxies, ...fresh];
+      addedIds = fresh.map(i => i.id);
     }
 
     assignAndSaveProxies(merged, selectedAttachType);
-    notify(`Imported ${newItems.length} ${importProxyType} proxies. Total proxy pool is now ${merged.length}.`);
+
+    if (addedIds.length === 0) {
+      notify(`All ${newItems.length} proxies are already in your pool. Total: ${merged.length}.`);
+      return;
+    }
+
+    if (importProxyType === 'AUTO') {
+      notify(`Imported ${addedIds.length} proxies. Auto-detecting live proxy protocols...`);
+      void probeAndUpdateProxies(merged, addedIds, {
+        forceHandshakeType: false,
+        summaryPrefix: `Imported ${addedIds.length} proxies`
+      });
+    } else {
+      notify(`Imported ${addedIds.length} ${importProxyType} proxies. Total proxy pool is now ${merged.length}.`);
+    }
   };
 
-  // Multiple File Upload handler (.txt)
+  // Multiple File Upload handler (.txt, .csv, .json)
   const handleMultipleFilesUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    let combinedText = '';
+    const parsed: ProxyItem[] = [];
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       const text = await file.text();
-      combinedText += '\n' + text;
+      parsed.push(...parseProxyLines(text, importProxyType));
     }
 
-    const parsed = parseProxyLines(combinedText, importProxyType);
     if (parsed.length === 0) {
-      notifyError('No valid proxies found in selected files. Format: IP:PORT or IP:PORT:USER:PASS.');
+      notifyError('No valid proxies found in selected files. Supports JSON arrays, IP:PORT, IP:PORT:USER:PASS, or protocol://IP:PORT.');
       return;
     }
 
@@ -289,7 +711,7 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
 
     const parsed = parseProxyLines(pasteText, importProxyType);
     if (parsed.length === 0) {
-      notifyError('Please enter at least one valid proxy (e.g. IP:PORT, IP:PORT:USER:PASS, or https://IP:PORT).');
+      notifyError('No valid proxies recognized. Paste JSON proxy arrays, IP:PORT, IP:PORT:USER:PASS, or protocol://IP:PORT.');
       return;
     }
 
@@ -297,7 +719,7 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
     setPasteText('');
   };
 
-  // Single Proxy Validation
+  // Single Proxy Validation + Protocol Detection
   const handleCheckSingleProxy = async (proxyId: string) => {
     const target = proxies.find(p => p.id === proxyId);
     if (!target) return;
@@ -311,11 +733,18 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
         body: JSON.stringify({ host: target.host, port: target.port, username: target.username, password: target.password, type: target.type || 'HTTP' })
       });
       const data = await res.json();
-      
+
+      const { explicitType } = extractExplicitProxyType(target.raw || '');
+      const updatedType =
+        data.detectedType && (data.detectionMethod === 'handshake' || !explicitType)
+          ? (data.detectedType as ProxyType)
+          : (target.type || 'HTTP');
+
       const updatedList = proxies.map(p => {
         if (p.id !== proxyId) return p;
         return {
           ...p,
+          type: updatedType,
           status: (data.online ? 'online' : 'offline') as ProxyHealthStatus,
           latencyMs: data.latencyMs,
           country: data.country || p.country,
@@ -328,67 +757,24 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
       });
 
       assignAndSaveProxies(updatedList, selectedAttachType);
+      if (data.online && data.detectedType) {
+        notify(`${target.host}:${target.port} online — detected protocol: ${updatedType} (${data.detectionMethod === 'handshake' ? 'live handshake' : 'port hint'}).`);
+      }
     } catch (e: any) {
       onUpdateProxies(proxies.map(p => p.id === proxyId ? { ...p, status: 'offline', error: e.message } : p));
     }
   };
 
-  // Batch Validate All Proxies
+  // Batch Validate & Detect All Proxies
   const handleValidateAllProxies = async () => {
     if (proxies.length === 0) {
       notifyError('Please import or paste proxies before validating.');
       return;
     }
-
-    setIsValidatingAll(true);
-    setValidatingProgress({ current: 0, total: proxies.length });
-    onUpdateProxies(proxies.map(p => ({ ...p, status: 'checking' })));
-
-    let verifiedList = [...proxies];
-    const batchSize = 5;
-
-    for (let i = 0; i < proxies.length; i += batchSize) {
-      const chunk = proxies.slice(i, i + batchSize);
-      setValidatingProgress({ current: Math.min(i + batchSize, proxies.length), total: proxies.length });
-
-      try {
-        const res = await fetch('/api/proxy/batch-check', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ proxies: chunk })
-        });
-        const data = await res.json();
-        
-        if (data.results && Array.isArray(data.results)) {
-          data.results.forEach((r: any) => {
-            verifiedList = verifiedList.map(item => {
-              if (item.host === r.host && item.port === String(r.port)) {
-                return {
-                  ...item,
-                  status: (r.online ? 'online' : 'offline') as ProxyHealthStatus,
-                  latencyMs: r.latencyMs,
-                  country: r.country || item.country,
-                  countryCode: r.countryCode || item.countryCode,
-                  city: r.city || item.city,
-                  isp: r.isp || item.isp,
-                  lastChecked: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-                  error: r.error
-                };
-              }
-              return item;
-            });
-          });
-        }
-      } catch (e) {
-        console.error('Batch validation error:', e);
-      }
-    }
-
-    assignAndSaveProxies(verifiedList, selectedAttachType);
-    setIsValidatingAll(false);
-    setValidatingProgress(null);
-    const onlineCount = verifiedList.filter(p => p.status === 'online').length;
-    notify(`Batch validation complete: ${onlineCount} of ${verifiedList.length} proxies online.`);
+    await probeAndUpdateProxies(proxies, proxies.map(p => p.id), {
+      forceHandshakeType: true,
+      summaryPrefix: 'Pool check complete'
+    });
   };
 
   // Re-shuffle & Rotate
@@ -503,10 +889,26 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
             onClick={handleValidateAllProxies}
             disabled={isValidatingAll || proxies.length === 0}
             className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs transition-all"
+            title="Test connection health and auto-detect proxy types (HTTP, HTTPS, SOCKS4, SOCKS5)"
           >
-            <Activity className={`w-3.5 h-3.5 ${isValidatingAll ? 'animate-spin' : ''}`} />
-            <span>{isValidatingAll ? `Validating (${validatingProgress?.current}/${validatingProgress?.total})...` : 'Validate All'}</span>
+            <ShieldCheck className={`w-3.5 h-3.5 ${isValidatingAll ? 'animate-pulse' : ''}`} />
+            <span>
+              {isValidatingAll
+                ? `Detecting (${validatingProgress?.current}/${validatingProgress?.total})...`
+                : 'Detect Types & Validate'}
+            </span>
           </button>
+
+          {isValidatingAll && (
+            <button
+              onClick={() => { cancelProbeRef.current = true; }}
+              className="bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-bold px-3 py-2.5 rounded-xl text-xs flex items-center space-x-1.5"
+              title="Stop background checking"
+            >
+              <Square className="w-3 h-3 fill-amber-700" />
+              <span>Stop</span>
+            </button>
+          )}
 
           <button
             onClick={handleManualRotate}
@@ -696,9 +1098,10 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
               <span className="font-semibold text-slate-600">Proxy Type:</span>
               <select
                 value={importProxyType}
-                onChange={(e) => setImportProxyType(e.target.value as ProxyType)}
+                onChange={(e) => setImportProxyType(e.target.value as ProxyType | 'AUTO')}
                 className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
+                <option value="AUTO">Auto-Detect (Recommended)</option>
                 {PROXY_TYPES.map(t => (
                   <option key={t} value={t}>{t}</option>
                 ))}
@@ -732,15 +1135,17 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
             className="border-2 border-dashed border-slate-200 hover:border-blue-500 bg-slate-50 hover:bg-blue-50/40 rounded-2xl p-6 text-center cursor-pointer transition-all flex flex-col items-center justify-center"
           >
             <FileText className="w-8 h-8 text-slate-400 mb-2" />
-            <p className="text-xs font-bold text-slate-800">Choose .txt Proxy Files ({importProxyType} / Auto-Scheme)</p>
-            <p className="text-[11px] text-slate-400 mt-1">Supports IP:PORT, IP:PORT:USER:PASS, or protocol://IP:PORT</p>
+            <p className="text-xs font-bold text-slate-800">
+              Choose .txt, .csv, or .json Proxy Files ({importProxyType === 'AUTO' ? 'Auto-Detect Type' : importProxyType})
+            </p>
+            <p className="text-[11px] text-slate-400 mt-1">Supports JSON arrays, IP:PORT, IP:PORT:USER:PASS, or protocol://IP:PORT</p>
             <span className="mt-3 bg-white border border-slate-200 px-3 py-1 rounded-lg text-xs font-bold text-blue-600 shadow-2xs">
               Select Files
             </span>
             <input
               ref={fileInputRef}
               type="file"
-              accept=".txt"
+              accept=".txt,.csv,.json,application/json"
               multiple
               onChange={handleMultipleFilesUpload}
               className="hidden"
@@ -753,16 +1158,27 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
               rows={4}
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
-              placeholder={`Paste ${importProxyType} proxies (one per line):\n45.38.107.97:6014:user:pass\nsocks5://198.23.243.226:6361:user:pass\nhttps://38.154.185.97:6370`}
+              placeholder={`Paste JSON array or lines — protocols & locations auto-detect:\n[{"proxy":"socks4://37.26.86.206:4145","protocol":"socks4",...}]\n45.38.107.97:6014:user:pass\nsocks5://198.23.243.226:6361`}
               className="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
-            <div className="flex justify-end mt-2">
+            <div className="flex items-center justify-between gap-2 mt-2">
+              <div className="text-[11px] text-slate-500 font-medium truncate">
+                {pastePreviewSummary
+                  ? pastePreviewSummary.text
+                  : importProxyType === 'AUTO'
+                    ? 'Auto-detects JSON proxy lists, schemes, ports, and live handshakes.'
+                    : `Forcing unschemed entries to ${importProxyType}.`}
+              </div>
               <button
                 type="submit"
-                className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs"
+                className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-5 py-2 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>{importMode === 'append' ? `Add ${importProxyType} Proxies` : `Import & Replace (${importProxyType})`}</span>
+                <span>
+                  {importMode === 'append'
+                    ? `Import${importProxyType === 'AUTO' ? ' & Detect' : ` ${importProxyType}`}`
+                    : `Replace${importProxyType === 'AUTO' ? ' & Detect' : ` (${importProxyType})`}`}
+                </span>
               </button>
             </div>
           </form>
