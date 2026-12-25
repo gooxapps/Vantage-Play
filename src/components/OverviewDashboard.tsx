@@ -106,10 +106,10 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   // Helper to extract clean youtube ID
   const getCleanYoutubeId = (assignedVideoId: string | null) => {
-    if (!assignedVideoId) return 'dQw4w9WgXcQ';
+    if (!assignedVideoId) return '';
     const v = videos.find(item => item.id === assignedVideoId || item.videoId === assignedVideoId);
     if (v && v.videoId) return v.videoId;
-    return assignedVideoId.replace(/^v_/, '') || 'dQw4w9WgXcQ';
+    return assignedVideoId.replace(/^v_/, '');
   };
 
   const handleSettingChange = (key: keyof AppSettings, value: any) => {
@@ -773,7 +773,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 </div>
               ) : (
                 <div className={`grid grid-cols-1 ${isWallFullWidth ? 'md:grid-cols-2 xl:grid-cols-3' : 'md:grid-cols-2'} gap-4`}>
-                  {players.map((player) => {
+                  {players.map((player, idx) => {
                     const cleanVid = getCleanYoutubeId(player.assignedVideoId);
                     const isPlaying = player.status === 'Playing';
 
@@ -816,6 +816,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                             cleanVideoId={cleanVid}
                             masterVolume={settings.masterVolume}
                             masterMuted={settings.masterMuted}
+                            slotIndex={idx}
                           />
                         </div>
 

@@ -25,6 +25,7 @@ import {
   resetBaselineSnapshot,
   deleteChannelSnapshot
 } from './utils/viewTracker';
+import { nextUid } from './utils/uid';
 
 // Pre-load the user's uploaded 10 Webshare proxies
 const initialWebshareRaw = `45.38.107.97:6014:fipnityt:smf26fi256z9
@@ -208,7 +209,15 @@ export default function App() {
   const [channels, setChannels] = useState<ConnectedChannel[]>(() => safeReadStorage<ConnectedChannel[]>(STORAGE_KEYS.channels, []));
   const [playerQueues, setPlayerQueues] = useState<Record<string, string[]>>(() => safeReadStorage<Record<string, string[]>>(STORAGE_KEYS.queues, {}));
   const [events, setEvents] = useState<RecentEvent[]>([]);
-  const [history, setHistory] = useState<PlaybackHistoryRecord[]>(() => safeReadStorage<PlaybackHistoryRecord[]>(STORAGE_KEYS.history, []));
+  const [history, setHistory] = useState<PlaybackHistoryRecord[]>(() => {
+    const saved = safeReadStorage<PlaybackHistoryRecord[]>(STORAGE_KEYS.history, []);
+    const seen = new Set<string>();
+    return saved.filter(item => {
+      if (!item?.id || seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    });
+  });
   const [settings, setSettings] = useState<AppSettings>(() => ({
     ...initialSettings,
     playbackMode: 'Built-in Dashboard Player',
@@ -261,6 +270,8 @@ export default function App() {
   const rotatingLockRef = useRef<Record<string, number>>({});
   // High-precision wall-clock timestamp ref so timers never drift from real time
   const lastWallTickRef = useRef<number>(Date.now());
+  // Throttle playVideo nudges for unstarted/cued iframes so we never spam commands
+  const lastPlayNudgeRef = useRef<Record<string, number>>({});
 
   // Master & Per-Player Audio Volume Controls (Never forces mute when lowering slider to 1%-3%)
   const handleMasterVolumeChange = (volume: number) => {
@@ -330,7 +341,7 @@ export default function App() {
       return next;
     });
     const ev: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'assigned',
       message: `Playback speed set to ${rate}x across all player slots.`,
       timestamp: new Date().toISOString(),
@@ -351,7 +362,7 @@ export default function App() {
       return next;
     });
     const ev: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'assigned',
       message: `Random fast-forward speeds applied (${summaryParts.slice(0, 4).join(', ')}${summaryParts.length > 4 ? '...' : ''}).`,
       timestamp: new Date().toISOString(),
@@ -387,7 +398,7 @@ export default function App() {
 
       if (p.assignedVideoId && sessionWatchSec > 0) {
         const histItem: PlaybackHistoryRecord = {
-          id: `h_${Date.now()}_${p.id}`,
+          id: nextUid(`h_${p.id}`),
           playerName: p.name,
           videoId: p.assignedVideoId,
           videoTitle: p.assignedVideoTitle || 'Video',
@@ -428,13 +439,13 @@ export default function App() {
         const targetRounds = settings.maxRotationRounds || 0;
         if (targetRounds > 0 && nextRounds >= targetRounds) {
           const finishEv: RecentEvent = {
-            id: `e_${Date.now()}_${p.id}`,
+            id: nextUid(`e_${p.id}`),
             type: 'completed',
             message: `Bot target reached: ${p.name} completed all ${targetRounds} rotation rounds! Playback stopped.`,
             timestamp: new Date().toISOString(),
             timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
           };
-          setEvents(evs => [finishEv, ...evs]);
+          setEvents(evs => [finishEv, ...evs.slice(0, 49)]);
 
           return prevPlayers.map(item => item.id === playerId ? {
             ...item,
@@ -454,7 +465,7 @@ export default function App() {
       const nextVid = videos.find(v => v.id === nextVidId || v.videoId === nextVidId) || eligibleVideos[nextIndex % eligibleVideos.length];
 
       const rotateEv: RecentEvent = {
-        id: `e_${Date.now()}_${p.id}`,
+        id: nextUid(`e_${p.id}`),
         type: 'assigned',
         message: `${p.name} finished video -> auto-rotated to "${nextVid?.title || 'Next Video'}" (Round ${nextRounds + 1}/${settings.maxRotationRounds || 'Endless'})`,
         timestamp: new Date().toISOString(),
@@ -492,13 +503,13 @@ export default function App() {
   const handleResetRounds = () => {
     setPlayers(prev => prev.map(p => ({ ...p, roundsCompleted: 0 })));
     const ev: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'retry',
       message: 'Reset rotation round counters for all player slots to 0.',
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(evs => [ev, ...evs]);
+    setEvents(evs => [ev, ...evs.slice(0, 49)]);
   };
 
   // High-Precision Real-Time Watch Clock (Counts ONLY while actively playing & verified in YouTube iframe)
@@ -521,17 +532,32 @@ export default function App() {
 
           // Re-register YouTube listeners if iframe hasn't sent initial telemetry yet
           if (p.playbackMode === 'Built-in Dashboard Player' && !p.ytSyncVerified) {
-            const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${p.id}"]`);
-            iframes.forEach(iframe => {
-              registerYouTubeListeners(iframe.contentWindow, p.id);
-              postYouTubeCommand(iframe.contentWindow, 'playVideo', []);
-            });
+            const lastNudge = lastPlayNudgeRef.current[p.id] || 0;
+            if (nowMs - lastNudge >= 1500) {
+              lastPlayNudgeRef.current[p.id] = nowMs;
+              const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${p.id}"]`);
+              iframes.forEach(iframe => {
+                registerYouTubeListeners(iframe.contentWindow, p.id);
+                postYouTubeCommand(iframe.contentWindow, 'playVideo', []);
+              });
+            }
             // Do NOT fabricate fake watch seconds while video hasn't actually started playing!
             return p;
           }
 
           // In Built-in Dashboard Player mode, only count time while YouTube playerState === 1 (Playing)
           if (p.playbackMode === 'Built-in Dashboard Player' && p.ytPlayerState !== 1) {
+            // If stuck in unstarted (-1) or cued (5), periodically nudge playback without counting time
+            if (p.ytPlayerState === -1 || p.ytPlayerState === 5 || p.ytPlayerState === undefined) {
+              const lastNudge = lastPlayNudgeRef.current[p.id] || 0;
+              if (nowMs - lastNudge >= 2000) {
+                lastPlayNudgeRef.current[p.id] = nowMs;
+                const iframes = document.querySelectorAll<HTMLIFrameElement>(`iframe[data-player-id="${p.id}"]`);
+                iframes.forEach(iframe => {
+                  postYouTubeCommand(iframe.contentWindow, 'playVideo', []);
+                });
+              }
+            }
             return p;
           }
 
@@ -578,7 +604,7 @@ export default function App() {
             const roundedSession = Math.round(nextSessionWatch);
             if (roundedSession > 0) {
               const histItem: PlaybackHistoryRecord = {
-                id: `h_${Date.now()}_${p.id}`,
+                id: nextUid(`h_${p.id}`),
                 playerName: p.name,
                 videoId: p.assignedVideoId,
                 videoTitle: p.assignedVideoTitle || 'Video',
@@ -749,7 +775,7 @@ export default function App() {
               const roundedSession = Math.round(p.currentSessionWatchSeconds ?? 0);
               if (p.assignedVideoId && roundedSession > 0) {
                 const histItem: PlaybackHistoryRecord = {
-                  id: `h_${Date.now()}_${p.id}`,
+                  id: nextUid(`h_${p.id}`),
                   playerName: p.name,
                   videoId: p.assignedVideoId,
                   videoTitle: p.assignedVideoTitle || 'Video',
@@ -838,13 +864,13 @@ export default function App() {
     setPlayers([...currentPlayers]);
 
     const newEv: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'assigned',
       message: `Sequentially assigned ${Math.min(eligibleVideos.length, currentPlayers.length)} channel videos across ${currentPlayers.length} player slots in ${settings.playbackMode} mode.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(prev => [newEv, ...prev]);
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
   };
 
   // One-click Auto Assign all channel videos to dedicated Built-in player slots
@@ -867,7 +893,7 @@ export default function App() {
       const assignedVid = eligibleVideos[i % eligibleVideos.length];
       const existingPlayer = players[i];
       const name = existingPlayer ? existingPlayer.name : getPlayerName(i);
-      const id = existingPlayer ? existingPlayer.id : `p_${Date.now()}_${i}`;
+      const id = existingPlayer ? existingPlayer.id : nextUid(`p_${i}`);
       const proxy = proxies.length > 0 ? proxies[i % proxies.length] : null;
 
       // Sequential rotating queue for each player
@@ -915,13 +941,13 @@ export default function App() {
     }));
 
     const newEv: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'assigned',
       message: `Automatically assigned ${Math.min(eligibleVideos.length, targetCount)} channel videos sequentially across ${updatedPlayers.length} player slots in Built-in Dashboard Player mode.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(prev => [newEv, ...prev]);
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
   };
 
   const handleShuffleQueue = () => {
@@ -976,7 +1002,7 @@ export default function App() {
             const vid = videos.length > 0 ? videos[i % videos.length] : null;
             const prx = proxies.length > 0 ? proxies[i % proxies.length] : null;
             added.push({
-              id: `p_${Date.now()}_${i}`,
+              id: nextUid(`p_${i}`),
               name: getPlayerName(i),
               assignedVideoId: vid ? vid.id : null,
               assignedVideoTitle: vid ? vid.title : 'No video assigned',
@@ -1037,13 +1063,13 @@ export default function App() {
       return next;
     });
     const newEvent: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'start',
       message: `Playback session started in ${settings.playbackMode} mode across active player slots.`,
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(prev => [newEvent, ...prev]);
+    setEvents(prev => [newEvent, ...prev.slice(0, 49)]);
   };
 
   // Global Controls: Play All, Pause All
@@ -1059,13 +1085,13 @@ export default function App() {
       return { ...p, status: 'Playing', sessionStartTime: p.sessionStartTime || nowStr };
     }));
     const newEv: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'start',
       message: 'Global command: Play All executed across all player slots.',
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(prev => [newEv, ...prev]);
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
   };
 
   const handlePauseAll = () => {
@@ -1074,13 +1100,13 @@ export default function App() {
       return { ...p, status: 'Stopped', ytPlayerState: 2 };
     }));
     const newEv: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'stopped',
       message: 'Global command: Pause/Stop All executed. Watch-time recording paused.',
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(prev => [newEv, ...prev]);
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
   };
 
   const handleTogglePlayerStatus = (playerId: string) => {
@@ -1093,13 +1119,13 @@ export default function App() {
         syncPlayerAudioAndSpeed(p, settings.masterVolume, settings.masterMuted);
       }
       const newEv: RecentEvent = {
-        id: `e_${Date.now()}`,
+        id: nextUid(`e_${p.id}`),
         type: nextStatus === 'Playing' ? 'start' : 'stopped',
         message: `${p.name} status changed to ${nextStatus}`,
         timestamp: new Date().toISOString(),
         timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
       };
-      setEvents(evs => [newEv, ...evs]);
+      setEvents(evs => [newEv, ...evs.slice(0, 49)]);
       return {
         ...p,
         status: nextStatus,
@@ -1198,7 +1224,7 @@ export default function App() {
 
     const deltaSign = mergeResult.channelDelta >= 0 ? '+' : '';
     const newEv: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'assigned',
       message: mergeResult.isReturning
         ? `Returning channel recognized: "${trackedChannel.title}" (Import #${mergeResult.channelSnapshot.importCount}) — Before: ${mergeResult.channelSnapshot.initialViews.toLocaleString()} → After: ${mergeResult.channelSnapshot.latestViews.toLocaleString()} views (${deltaSign}${mergeResult.channelDelta.toLocaleString()}).`
@@ -1206,7 +1232,7 @@ export default function App() {
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(prev => [newEv, ...prev]);
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
   };
 
   const handleRemoveChannel = (channelId: string) => {
@@ -1253,13 +1279,13 @@ export default function App() {
 
       const deltaSign = mergeResult.channelDelta >= 0 ? '+' : '';
       const newEv: RecentEvent = {
-        id: `e_${Date.now()}`,
+        id: nextUid('e'),
         type: 'assigned',
         message: `Synced "${mergeResult.annotatedChannel.title}" live views — Before: ${mergeResult.channelSnapshot.initialViews.toLocaleString()} → After: ${mergeResult.channelSnapshot.latestViews.toLocaleString()} (${deltaSign}${mergeResult.channelDelta.toLocaleString()}).`,
         timestamp: new Date().toISOString(),
         timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
       };
-      setEvents(prev => [newEv, ...prev]);
+      setEvents(prev => [newEv, ...prev.slice(0, 49)]);
     } catch (err: any) {
       console.error('Channel synchronization error:', err);
       alert(err.message || 'Channel synchronization failed.');
@@ -1286,13 +1312,13 @@ export default function App() {
 
   const handleRefreshAll = () => {
     const newEv: RecentEvent = {
-      id: `e_${Date.now()}`,
+      id: nextUid('e'),
       type: 'start',
       message: 'System telemetry refreshed.',
       timestamp: new Date().toISOString(),
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
-    setEvents(prev => [newEv, ...prev]);
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
   };
 
   return (

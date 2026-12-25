@@ -30,6 +30,7 @@ import {
 import { Player, VideoItem, AppSettings, PlaybackMode, ProxyItem } from '../types';
 import { BuiltInPlayerModal } from './BuiltInPlayerModal';
 import { YouTubeSlotFrame } from './YouTubeSlotFrame';
+import { nextUid } from '../utils/uid';
 
 interface PlayerManagerViewProps {
   players: Player[];
@@ -134,7 +135,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
     const assignedProxy = proxies.length > 0 ? proxies[nextIndex % proxies.length] : null;
 
     const newPlayer: Player = {
-      id: `p_${Date.now()}_${nextIndex}`,
+      id: nextUid(`p_${nextIndex}`),
       name,
       assignedVideoId: assignedVid ? assignedVid.id : null,
       assignedVideoTitle: assignedVid ? assignedVid.title : 'No video assigned',
@@ -175,7 +176,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
       const proxy = proxies.length > 0 ? proxies[i % proxies.length] : null;
 
       newPlayers.push({
-        id: `p_${Date.now()}_${i}`,
+        id: nextUid(`p_${i}`),
         name,
         assignedVideoId: vid.id,
         assignedVideoTitle: vid.title,
@@ -260,10 +261,10 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
 
   // Helper to extract clean youtube ID
   const getCleanYoutubeId = (assignedVideoId: string | null) => {
-    if (!assignedVideoId) return 'dQw4w9WgXcQ';
+    if (!assignedVideoId) return '';
     const v = videos.find(item => item.id === assignedVideoId || item.videoId === assignedVideoId);
     if (v && v.videoId) return v.videoId;
-    return assignedVideoId.replace(/^v_/, '') || 'dQw4w9WgXcQ';
+    return assignedVideoId.replace(/^v_/, '');
   };
 
   const eligibleVideoCount = videos.filter(v => v.included && v.availability === 'Available').length;
@@ -380,7 +381,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {players.map((p) => {
+            {players.map((p, idx) => {
               const cleanVid = getCleanYoutubeId(p.assignedVideoId);
               return (
                 <div key={p.id} className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
@@ -406,6 +407,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                       cleanVideoId={cleanVid}
                       masterVolume={settings.masterVolume}
                       masterMuted={settings.masterMuted}
+                      slotIndex={idx}
                     />
                   </div>
 
@@ -766,7 +768,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
 
       {/* Players Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {players.map((player) => (
+        {players.map((player, idx) => (
           <div key={player.id} className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-3">
@@ -821,8 +823,8 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                 </div>
               </div>
 
-              {/* LIVE VISIBLE VIDEO SCREEN DIRECTLY IN CARD (NO HIDING!) */}
-              {showInlineScreens && player.playbackMode === 'Built-in Dashboard Player' && (
+              {/* LIVE VISIBLE VIDEO SCREEN DIRECTLY IN CARD (Avoid duplicate iframe when Multi-Grid Wall is open) */}
+              {!showMultiGrid && showInlineScreens && player.playbackMode === 'Built-in Dashboard Player' && (
                 <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden mb-3.5 shadow-sm border border-slate-900/10">
                   <YouTubeSlotFrame
                     key={`${player.id}-${getCleanYoutubeId(player.assignedVideoId)}`}
@@ -831,6 +833,7 @@ export const PlayerManagerView: React.FC<PlayerManagerViewProps> = ({
                     cleanVideoId={getCleanYoutubeId(player.assignedVideoId)}
                     masterVolume={settings.masterVolume}
                     masterMuted={settings.masterMuted}
+                    slotIndex={idx}
                   />
                 </div>
               )}
