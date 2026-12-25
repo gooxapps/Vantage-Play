@@ -545,8 +545,13 @@ export function createApiApp() {
           durationSeconds: totalSecs,
           publicationDate: v.snippet.publishedAt ? v.snippet.publishedAt.split('T')[0] : '2025-01-01',
           category,
-          availability: v.status?.uploadStatus === 'processed' ? 'Available' : 'Unavailable',
-          included: true,
+          availability:
+            v.status?.embeddable === false
+              ? 'Embed Disabled'
+              : v.status?.uploadStatus === 'processed'
+              ? 'Available'
+              : 'Unavailable',
+          included: v.status?.embeddable !== false,
           channelName: v.snippet.channelTitle || 'YouTube Channel',
           viewCount: v.statistics?.viewCount ? Number(v.statistics.viewCount) : 0
         };
@@ -593,19 +598,49 @@ export function createApiApp() {
     return regexMatch?.[1] || '';
   };
 
+  // Resolve channel live URLs like https://www.youtube.com/@handle/live or /channel/UC.../live
+  const resolveChannelLiveVideoId = async (rawInput: string): Promise<string> => {
+    const trimmed = (rawInput || '').trim();
+    if (!trimmed || !/youtube\.com/i.test(trimmed)) return '';
+    try {
+      const normalizedUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const u = new URL(normalizedUrl);
+      if (!/\/live\/?$/i.test(u.pathname)) return '';
+      const resp = await fetch(normalizedUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9'
+        },
+        redirect: 'follow'
+      });
+      if (!resp.ok) return '';
+      const html = await resp.text();
+      const canonicalMatch = html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']https?:\/\/(?:www\.)?youtube\.com\/watch\?v=([a-zA-Z0-9_-]{11})["']/i);
+      if (canonicalMatch?.[1]) return canonicalMatch[1];
+      const videoIdMatch = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+      return videoIdMatch?.[1] || '';
+    } catch {
+      return '';
+    }
+  };
+
   app.get('/api/youtube/video', async (req, res) => {
     const rawUrl = ((req.query.url as string) || (req.query.v as string) || (req.query.q as string) || '').trim();
-    const videoId = extractYouTubeVideoId(rawUrl);
+    let videoId = extractYouTubeVideoId(rawUrl);
 
     if (!videoId) {
-      return res.status(400).json({ error: 'Invalid YouTube video link or ID. Paste a full YouTube video URL or 11-character video ID.' });
+      videoId = await resolveChannelLiveVideoId(rawUrl);
+    }
+
+    if (!videoId) {
+      return res.status(400).json({ error: 'Invalid YouTube link or ID. Paste a YouTube live stream link, /watch?v=..., /live/..., /@channel/live, or 11-character video ID.' });
     }
 
     const activeKey = resolveYoutubeApiKey(req);
 
     try {
       if (activeKey) {
-        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,status,statistics&id=${encodeURIComponent(videoId)}&key=${activeKey}`;
+        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,status,statistics,liveStreamingDetails&id=${encodeURIComponent(videoId)}&key=${activeKey}`;
         const vResponse = await fetch(detailsUrl);
         const vData = await vResponse.json();
 
@@ -630,14 +665,17 @@ export function createApiApp() {
           String(seconds).padStart(2, '0')
         ].filter(Boolean).join(':');
 
-        const isShort = totalSecs > 0 && totalSecs <= 60;
-        const isLive = v.snippet?.liveBroadcastContent === 'live' || v.snippet?.liveBroadcastContent === 'closed';
+        const broadcastState = (v.snippet?.liveBroadcastContent || 'none') as 'live' | 'upcoming' | 'none';
+        const isShort = broadcastState === 'none' && totalSecs > 0 && totalSecs <= 60;
+        const isLive = broadcastState === 'live' || broadcastState === 'upcoming' || Boolean(v.liveStreamingDetails?.actualStartTime);
         const category = isShort ? 'Short' : isLive ? 'Livestream Recording' : 'Video';
         const embedAllowed = v.status?.embeddable !== false;
+        const streamPlayableStatus =
+          v.status?.uploadStatus === 'processed' || broadcastState === 'live' || broadcastState === 'upcoming';
         const availability =
           !embedAllowed
             ? 'Embed Disabled'
-            : v.status?.uploadStatus === 'processed'
+            : streamPlayableStatus
             ? 'Available'
             : 'Unavailable';
 
@@ -646,15 +684,17 @@ export function createApiApp() {
             id: `v_${v.id}`,
             title: v.snippet?.title || `YouTube Video (${videoId})`,
             videoId: v.id,
-            duration: formattedDuration.length === 5 ? `00:${formattedDuration}` : formattedDuration || '00:00',
+            duration: broadcastState === 'live' ? 'LIVE' : formattedDuration.length === 5 ? `00:${formattedDuration}` : formattedDuration || '00:00',
             durationSeconds: totalSecs,
             publicationDate: v.snippet?.publishedAt ? v.snippet.publishedAt.split('T')[0] : new Date().toISOString().split('T')[0],
             category,
             availability,
-            included: true,
-            channelName: v.snippet?.channelTitle || 'Single Video Import',
+            included: embedAllowed,
+            channelName: v.snippet?.channelTitle || 'Live Stream',
             channelId: v.snippet?.channelId || undefined,
-            viewCount: v.statistics?.viewCount ? Number(v.statistics.viewCount) : 0
+            viewCount: v.statistics?.viewCount ? Number(v.statistics.viewCount) : 0,
+            liveBroadcastContent: broadcastState,
+            concurrentViewers: v.liveStreamingDetails?.concurrentViewers ? Number(v.liveStreamingDetails.concurrentViewers) : undefined
           }
         });
       }
@@ -663,41 +703,91 @@ export function createApiApp() {
       const oembedRes = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`);
       if (oembedRes.ok) {
         const meta = await oembedRes.json();
+        const looksLive = /\/live(\/|$)/i.test(rawUrl);
         return res.json({
           video: {
             id: `v_${videoId}`,
             title: meta.title || `YouTube Video (${videoId})`,
             videoId,
+            duration: looksLive ? 'LIVE' : '--:--',
+            durationSeconds: 0,
+            publicationDate: new Date().toISOString().split('T')[0],
+            category: rawUrl.includes('/shorts/') ? 'Short' : looksLive ? 'Livestream Recording' : 'Video',
+            availability: 'Available',
+            included: true,
+            channelName: meta.author_name || 'Live Stream',
+            viewCount: 0,
+            liveBroadcastContent: looksLive ? 'live' : 'none'
+          }
+        });
+      }
+
+      if (oembedRes.status === 401 || oembedRes.status === 403) {
+        return res.json({
+          video: {
+            id: `v_${videoId}`,
+            title: `YouTube Video (${videoId})`,
+            videoId,
             duration: '--:--',
             durationSeconds: 0,
             publicationDate: new Date().toISOString().split('T')[0],
             category: rawUrl.includes('/shorts/') ? 'Short' : 'Video',
-            availability: 'Available',
-            included: true,
-            channelName: meta.author_name || 'Single Video Import',
+            availability: 'Embed Disabled',
+            included: false,
+            channelName: 'Live Stream',
             viewCount: 0
           }
         });
       }
 
-      return res.json({
-        video: {
-          id: `v_${videoId}`,
-          title: `YouTube Video (${videoId})`,
-          videoId,
-          duration: '--:--',
-          durationSeconds: 0,
-          publicationDate: new Date().toISOString().split('T')[0],
-          category: rawUrl.includes('/shorts/') ? 'Short' : 'Video',
-          availability: 'Available',
-          included: true,
-          channelName: 'Single Video Import',
-          viewCount: 0
-        }
+      if (oembedRes.status === 404) {
+        return res.status(404).json({ error: `YouTube video "${videoId}" was not found or is private.` });
+      }
+
+      return res.status(oembedRes.status >= 400 ? oembedRes.status : 502).json({
+        error: `Could not verify embed availability for video "${videoId}" (YouTube returned status ${oembedRes.status}).`
       });
     } catch (err: any) {
       console.error('YouTube single video lookup error:', err);
       res.status(500).json({ error: err.message || 'Failed to resolve YouTube video link.' });
+    }
+  });
+
+  app.get('/api/youtube/live-stats', async (req, res) => {
+    const rawId = ((req.query.videoId as string) || '').trim();
+    const videoId = extractYouTubeVideoId(rawId);
+    if (!videoId) {
+      return res.status(400).json({ error: 'Valid videoId is required.' });
+    }
+    const activeKey = resolveYoutubeApiKey(req);
+    if (!activeKey) {
+      return res.json({
+        videoId,
+        hasApiKey: false
+      });
+    }
+    try {
+      const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,liveStreamingDetails,statistics&id=${encodeURIComponent(videoId)}&key=${activeKey}`;
+      const r = await fetch(detailsUrl);
+      const data = await r.json();
+      if (!r.ok) {
+        return res.status(r.status).json({ error: data.error?.message || 'Failed to fetch live stats.' });
+      }
+      const v = data.items?.[0];
+      if (!v) {
+        return res.status(404).json({ error: 'Stream not found.' });
+      }
+      return res.json({
+        videoId: v.id,
+        hasApiKey: true,
+        title: v.snippet?.title,
+        channelName: v.snippet?.channelTitle,
+        liveBroadcastContent: v.snippet?.liveBroadcastContent || 'none',
+        concurrentViewers: v.liveStreamingDetails?.concurrentViewers ? Number(v.liveStreamingDetails.concurrentViewers) : undefined,
+        viewCount: v.statistics?.viewCount ? Number(v.statistics.viewCount) : 0
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Live stats lookup failed.' });
     }
   });
 

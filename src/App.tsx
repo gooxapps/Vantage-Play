@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { OverviewDashboard } from './components/OverviewDashboard';
+import { LiveStreamView } from './components/LiveStreamView';
 import { ChannelLibraryView } from './components/ChannelLibraryView';
 import { PlayerManagerView } from './components/PlayerManagerView';
 import { ProxyManagerView, parseProxyLines } from './components/ProxyManagerView';
@@ -9,7 +10,7 @@ import { QueueView } from './components/QueueView';
 import { PlaybackHistoryView } from './components/PlaybackHistoryView';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
-import { Player, VideoItem, ConnectedChannel, RecentEvent, PlaybackHistoryRecord, AppSettings, ProxyItem, ChannelViewSnapshot } from './types';
+import { Player, VideoItem, ConnectedChannel, RecentEvent, PlaybackHistoryRecord, AppSettings, ProxyItem, ChannelViewSnapshot, LiveStreamConfig, LiveViewerSlot } from './types';
 import { initialSettings } from './mockData';
 import {
   pickRandomPlaybackSpeed,
@@ -53,7 +54,9 @@ const STORAGE_KEYS = {
   queues: 'vantage_queues_v1',
   settings: 'vantage_settings_v1',
   history: 'vantage_history_v1',
-  watchDay: 'vantage_watch_day_v1'
+  watchDay: 'vantage_watch_day_v1',
+  liveConfig: 'vantage_livestream_config_v1',
+  liveViewers: 'vantage_livestream_viewers_v1'
 };
 
 function getLocalDayKey(date = new Date()): string {
@@ -308,6 +311,39 @@ export default function App() {
     ...safeReadStorage<Partial<AppSettings>>(STORAGE_KEYS.settings, {})
   }));
 
+  const [liveConfig, setLiveConfig] = useState<LiveStreamConfig>(() => {
+    const saved = safeReadStorage<Partial<LiveStreamConfig>>(STORAGE_KEYS.liveConfig, {});
+    return {
+      streamUrl: saved.streamUrl || '',
+      videoId: saved.videoId || null,
+      title: saved.title || '',
+      channelName: saved.channelName || '',
+      liveBroadcastContent: saved.liveBroadcastContent || 'live',
+      concurrentViewersOnline: saved.concurrentViewersOnline,
+      concurrentSlots: saved.concurrentSlots || 10,
+      isActive: false,
+      quality: saved.quality || '144p (Lowest)',
+      masterMuted: saved.masterMuted ?? true,
+      masterVolume: saved.masterVolume ?? 25,
+      requireProxy: saved.requireProxy ?? true,
+      keepWatchingLive: saved.keepWatchingLive ?? true,
+      startedAt: saved.startedAt
+    };
+  });
+
+  const [liveViewers, setLiveViewers] = useState<LiveViewerSlot[]>(() => {
+    const saved = safeReadStorage<LiveViewerSlot[]>(STORAGE_KEYS.liveViewers, []);
+    if (!Array.isArray(saved)) return [];
+    return saved.map(v => ({
+      ...v,
+      status: v.status === 'Error' ? 'Error' : 'Stopped',
+      ytPlayerState: -1,
+      ytSyncVerified: false,
+      watchSeconds: isNewDayOnBoot ? 0 : (v.watchSeconds || 0),
+      proxyBlocked: false
+    }));
+  });
+
   useEffect(() => {
     try { localStorage.setItem(STORAGE_KEYS.watchDay, JSON.stringify(todayDayKey)); } catch {}
   }, [todayDayKey]);
@@ -399,6 +435,45 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem(STORAGE_KEYS.history, JSON.stringify(history)); } catch {}
   }, [history]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.liveConfig, JSON.stringify(liveConfig)); } catch {}
+  }, [liveConfig]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_KEYS.liveViewers, JSON.stringify(liveViewers)); } catch {}
+  }, [liveViewers]);
+
+  // Keep Live Stream viewer proxy assignments synchronized when proxies change
+  useEffect(() => {
+    const validById = new Map(proxies.map(pr => [pr.id, pr]));
+    const activePool = proxies.filter(p => p.status !== 'offline' && (!settings.preferredProxyType || settings.preferredProxyType === 'ALL' || (p.type || 'HTTP') === settings.preferredProxyType));
+    setLiveViewers(prev => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next = prev.map((v, idx) => {
+        const liveProxy = v.assignedProxy ? validById.get(v.assignedProxy.id) : undefined;
+        if (liveProxy && liveProxy.status !== 'offline') {
+          if (liveProxy !== v.assignedProxy || v.proxyBlocked) {
+            changed = true;
+            return { ...v, assignedProxy: liveProxy, proxyBlocked: false };
+          }
+          return v;
+        }
+        if (activePool.length > 0) {
+          const replacement = activePool[idx % activePool.length];
+          changed = true;
+          return { ...v, assignedProxy: replacement, proxyBlocked: false };
+        }
+        if (v.assignedProxy !== null) {
+          changed = true;
+          return { ...v, assignedProxy: null };
+        }
+        return v;
+      });
+      return changed ? next : prev;
+    });
+  }, [proxies, settings.preferredProxyType]);
 
   // Live refs for YouTube postMessage listener so volume/speed sync never goes stale
   const playersRef = useRef(players);
@@ -1315,7 +1390,7 @@ export default function App() {
 
     const loadedVideo: VideoItem = data.video;
     if (loadedVideo.availability === 'Embed Disabled') {
-      throw new Error(`"${loadedVideo.title}" has embedding disabled by the uploader on YouTube and cannot play inside embedded players.`);
+      throw new Error(`Embedding is disabled on YouTube for "${loadedVideo.title}". Turn on "Allow embedding" in YouTube Studio (Video Details → Show more) or load another video.`);
     }
 
     setVideos(prev => [loadedVideo, ...prev.filter(v => v.videoId !== loadedVideo.videoId)]);
@@ -1387,6 +1462,75 @@ export default function App() {
       timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
     };
     setEvents(prev => [newEv, ...prev.slice(0, 49)]);
+  };
+
+  // Dedicated Live Stream loader: populates concurrent real-time viewers isolated from VOD rotation
+  const handleLoadLiveStream = async (streamUrl: string, concurrentCount: number) => {
+    const res = await fetch(`/api/youtube/video?url=${encodeURIComponent(streamUrl)}`);
+    const data = await res.json();
+    if (!res.ok || !data.video) {
+      throw new Error(data.error || 'Could not resolve this live stream link.');
+    }
+
+    const loadedVideo: VideoItem = data.video;
+    if (loadedVideo.availability === 'Embed Disabled') {
+      throw new Error(`Embedding is disabled on YouTube for "${loadedVideo.title}". Turn on "Allow embedding" in YouTube Studio Live Control Room or use another live link.`);
+    }
+
+    const count = Math.max(1, Math.min(50, concurrentCount || 10));
+    const activeProxyPool = proxies.filter(
+      prx =>
+        prx.status !== 'offline' &&
+        (!settings.preferredProxyType ||
+          settings.preferredProxyType === 'ALL' ||
+          (prx.type || 'HTTP') === settings.preferredProxyType)
+    );
+
+    const newViewers: LiveViewerSlot[] = Array.from({ length: count }, (_, idx) => {
+      const assignedProxy = activeProxyPool.length > 0 ? activeProxyPool[idx % activeProxyPool.length] : null;
+      const blocked = liveConfig.requireProxy && !assignedProxy;
+      return {
+        id: nextUid(`lv_${idx + 1}`),
+        name: `Live ${idx + 1}`,
+        status: blocked ? 'Stopped' : 'Connecting',
+        ytPlayerState: -1,
+        ytSyncVerified: false,
+        watchSeconds: 0,
+        isMuted: liveConfig.masterMuted,
+        volume: liveConfig.masterVolume,
+        assignedProxy,
+        proxyBlocked: blocked,
+        stopReason: blocked ? 'No active proxy/VPN assigned to this live viewer.' : undefined,
+        lastStateChangeAt: Date.now()
+      };
+    });
+
+    setLiveConfig(prev => ({
+      ...prev,
+      streamUrl,
+      videoId: loadedVideo.videoId,
+      title: loadedVideo.title,
+      channelName: loadedVideo.channelName,
+      liveBroadcastContent: loadedVideo.liveBroadcastContent || 'live',
+      concurrentViewersOnline: loadedVideo.concurrentViewers,
+      concurrentSlots: count,
+      isActive: true,
+      startedAt: new Date().toISOString()
+    }));
+    setLiveViewers(newViewers);
+
+    const newEv: RecentEvent = {
+      id: nextUid('e'),
+      type: 'start',
+      message: `Live Stream launched "${loadedVideo.title}" across ${count} concurrent real-time viewers.`,
+      timestamp: new Date().toISOString(),
+      timeString: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
+    };
+    setEvents(prev => [newEv, ...prev.slice(0, 49)]);
+  };
+
+  const handleResetLiveWatchTime = () => {
+    setLiveViewers(prev => prev.map(v => ({ ...v, watchSeconds: 0 })));
   };
 
   const handleShuffleQueue = () => {
@@ -1878,7 +2022,8 @@ export default function App() {
         activeTab={activeTab} 
         setActiveTab={setActiveTab} 
         mobileOpen={mobileOpen} 
-        setMobileOpen={setMobileOpen} 
+        setMobileOpen={setMobileOpen}
+        liveStreamActive={liveConfig.isActive && Boolean(liveConfig.videoId)}
       />
 
       {/* Main Content Area */}
@@ -1886,6 +2031,7 @@ export default function App() {
         <Header 
           title={
             activeTab === 'overview' ? 'Vantage Play Dashboard' :
+            activeTab === 'livestream' ? 'Concurrent Live Stream' :
             activeTab === 'channels' ? 'Channel Library' :
             activeTab === 'players' ? 'Player Manager' :
             activeTab === 'proxies' ? 'Proxy Manager' :
@@ -1895,6 +2041,7 @@ export default function App() {
           }
           subtitle={
             activeTab === 'overview' ? 'Control and monitor your multi-player video playback.' :
+            activeTab === 'livestream' ? 'Run real-time concurrent YouTube live stream watchers continuously without stopping.' :
             activeTab === 'channels' ? 'Manage discovered videos and channel connections.' :
             activeTab === 'players' ? 'Configure player slots, Chrome tabs, and window instances.' :
             activeTab === 'proxies' ? 'Upload, manage, and assign proxies across active player slots.' :
@@ -1933,6 +2080,22 @@ export default function App() {
               onSetAllSpeed={handleSetAllSpeed}
               onRandomizeAllSpeeds={handleRandomizeAllSpeeds}
             />
+          )}
+
+          {(activeTab === 'livestream' || Boolean(liveConfig.videoId)) && (
+            <div className={activeTab === 'livestream' ? 'block' : 'hidden'}>
+              <LiveStreamView
+                config={liveConfig}
+                viewers={liveViewers}
+                proxies={proxies}
+                settings={settings}
+                onUpdateConfig={setLiveConfig}
+                onUpdateViewers={setLiveViewers}
+                onLoadLiveStream={handleLoadLiveStream}
+                onResetWatchTime={handleResetLiveWatchTime}
+                onNavigateTab={setActiveTab}
+              />
+            </div>
           )}
 
           {activeTab === 'channels' && (

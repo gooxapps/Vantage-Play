@@ -183,9 +183,14 @@ export const YouTubeSlotFrame: React.FC<YouTubeSlotFrameProps> = ({
         <div className="absolute inset-0 z-30 bg-rose-950/85 backdrop-blur-2xs flex flex-col items-center justify-center text-center px-4">
           <AlertTriangle className="w-7 h-7 text-rose-400 mb-1.5" />
           <p className="text-xs font-extrabold text-rose-200">Playback Failed — Stopped</p>
-          <p className="text-[10px] text-rose-300 mt-0.5 max-w-[230px]">
+          <p className="text-[10px] text-rose-300 mt-0.5 max-w-[240px]">
             {player.stopReason || 'This video encountered a playback error.'}
           </p>
+          {(player.stopReason || '').toLowerCase().includes('embed disabled') && (
+            <p className="text-[9px] text-rose-200/80 mt-1 max-w-[250px] leading-snug">
+              Enable &ldquo;Allow embedding&rdquo; in YouTube Studio for this video, or pick another video.
+            </p>
+          )}
         </div>
       )}
 

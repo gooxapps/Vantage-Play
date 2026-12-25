@@ -722,8 +722,13 @@ export const ChannelLibraryView: React.FC<ChannelLibraryViewProps> = ({
                             >
                               {video.title}
                             </div>
-                            <div className="text-slate-400 font-mono text-[11px] mt-0.5">
-                              {video.videoId} · {video.category} · {video.publicationDate}
+                            <div className="text-slate-400 font-mono text-[11px] mt-0.5 flex items-center flex-wrap gap-1.5">
+                              <span>{video.videoId} · {video.category} · {video.publicationDate}</span>
+                              {video.availability === 'Embed Disabled' && (
+                                <span className="font-sans font-bold text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">
+                                  Embed Disabled
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="px-5 py-3.5 font-medium text-slate-600">{video.channelName}</td>

@@ -91,6 +91,41 @@ export interface VideoItem {
   channelId?: string;
   viewCount?: number;
   initialViewCount?: number;
+  liveBroadcastContent?: 'live' | 'upcoming' | 'none';
+  concurrentViewers?: number;
+}
+
+export interface LiveViewerSlot {
+  id: string;
+  name: string;
+  status: 'Watching' | 'Buffering' | 'Connecting' | 'Paused' | 'Stopped' | 'Error';
+  ytPlayerState?: number;
+  ytSyncVerified?: boolean;
+  watchSeconds: number;
+  isMuted: boolean;
+  volume: number;
+  actualQuality?: string;
+  assignedProxy?: ProxyItem | null;
+  proxyBlocked?: boolean;
+  stopReason?: string;
+  lastStateChangeAt?: number;
+}
+
+export interface LiveStreamConfig {
+  streamUrl: string;
+  videoId: string | null;
+  title: string;
+  channelName: string;
+  liveBroadcastContent: 'live' | 'upcoming' | 'none';
+  concurrentViewersOnline?: number;
+  concurrentSlots: number;
+  isActive: boolean;
+  quality: PreferredQuality;
+  masterMuted: boolean;
+  masterVolume: number;
+  requireProxy: boolean;
+  keepWatchingLive: boolean;
+  startedAt?: string;
 }
 
 export interface VideoViewSnapshot {

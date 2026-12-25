@@ -8,7 +8,8 @@ import {
   BarChart3, 
   Settings, 
   PlayCircle,
-  Globe 
+  Globe,
+  Radio
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -16,10 +17,12 @@ interface SidebarProps {
   setActiveTab: (tab: string) => void;
   mobileOpen: boolean;
   setMobileOpen: (open: boolean) => void;
+  liveStreamActive?: boolean;
 }
 
 export const navItems = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'livestream', label: 'Live Stream', icon: Radio },
   { id: 'channels', label: 'Channel Library', icon: Library },
   { id: 'players', label: 'Player Manager', icon: MonitorPlay },
   { id: 'proxies', label: 'Proxy Manager', icon: Globe },
@@ -33,7 +36,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeTab, 
   setActiveTab, 
   mobileOpen, 
-  setMobileOpen 
+  setMobileOpen,
+  liveStreamActive = false
 }) => {
   return (
     <>
@@ -81,7 +85,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     setMobileOpen(false);
                   }}
                   className={`
-                    w-full flex items-center space-x-2.5 px-3 py-2 rounded-lg font-medium text-xs
+                    w-full flex items-center justify-between px-3 py-2 rounded-lg font-medium text-xs
                     transition-all duration-150
                     ${isActive 
                       ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30' 
@@ -89,8 +93,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     }
                   `}
                 >
-                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-white' : 'text-slate-400'}`} />
-                  <span className="truncate">{item.label}</span>
+                  <span className="flex items-center space-x-2.5 min-w-0">
+                    <Icon className={`w-4 h-4 shrink-0 ${
+                      isActive ? 'text-white' : item.id === 'livestream' && liveStreamActive ? 'text-rose-400' : 'text-slate-400'
+                    }`} />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.id === 'livestream' && liveStreamActive && (
+                    <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" title="Live Stream Running" />
+                  )}
                 </button>
               );
             })}
