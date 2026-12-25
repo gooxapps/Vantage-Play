@@ -17,7 +17,11 @@ import {
   RotateCcw,
   FastForward,
   CheckCircle2,
-  Activity
+  Activity,
+  Download,
+  Copy,
+  ExternalLink,
+  Terminal
 } from 'lucide-react';
 import { AppSettings, LiveStreamConfig, LiveViewerSlot, PreferredQuality, ProxyItem } from '../types';
 import {
@@ -27,6 +31,7 @@ import {
   registerYouTubeListeners,
   syncQualityToWindow
 } from '../utils/youtubeControl';
+import { buildDesktopProxyLauncherScript } from '../utils/desktopProxyLauncher';
 
 function formatTotalSeconds(totalSecs: number): string {
   const s = Math.max(0, Math.floor(totalSecs));
@@ -379,6 +384,7 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [expandedViewerId, setExpandedViewerId] = useState<string | null>(null);
   const [isRefreshingStats, setIsRefreshingStats] = useState<boolean>(false);
+  const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
 
   useEffect(() => {
     if (config.streamUrl && !urlInput) {
@@ -739,6 +745,43 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
     frames.forEach(f => syncQualityToWindow(f.contentWindow, newQ));
   };
 
+  const handleEnableLowAudio = () => {
+    handleMasterVolumeChange(5);
+    setSuccessMsg('Audio enabled at 5% low volume across all live viewers.');
+    setTimeout(() => setSuccessMsg(null), 3500);
+  };
+
+  const handleDownloadProxyLauncher = () => {
+    if (!config.videoId || activeProxyPool.length === 0) return;
+    const watchUrl = `https://www.youtube.com/watch?v=${config.videoId}`;
+    const scriptContent = buildDesktopProxyLauncherScript(
+      watchUrl,
+      config.title || config.videoId,
+      activeProxyPool,
+      viewers.length || config.concurrentSlots || 10
+    );
+    const blob = new Blob([scriptContent], { type: 'text/javascript;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'vantage-live-proxy-launcher.mjs';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setSuccessMsg('Downloaded vantage-live-proxy-launcher.mjs — run it with: node vantage-live-proxy-launcher.mjs');
+  };
+
+  const handleCopyCommand = async () => {
+    try {
+      await navigator.clipboard.writeText('node vantage-live-proxy-launcher.mjs');
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 2500);
+    } catch {
+      // Clipboard fallback ignored cleanly
+    }
+  };
+
   const watchingCount = viewers.filter(v => v.status === 'Watching' && !v.proxyBlocked).length;
   const bufferingCount = viewers.filter(v => v.status === 'Buffering').length;
   const totalLiveWatchSeconds = viewers.reduce((acc, v) => acc + (v.watchSeconds || 0), 0);
@@ -911,10 +954,34 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
           </div>
         )}
 
-        <div className="mt-3 p-3 rounded-xl bg-amber-50/90 border border-amber-200 text-amber-900 text-[11px] leading-relaxed flex items-start space-x-2">
-          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-          <div>
-            <strong className="font-bold">Why YouTube Live viewer count may stay at 0–1:</strong> Web browsers cannot route individual in-page video frames through SOCKS/HTTP proxies—all players in this tab share your single browser IP, and YouTube automatically deduplicates concurrent viewers from the same IP or silent muted embeds. To test with audio, click <strong>All Muted → Audio On</strong> at low volume (5%).
+        <div className="mt-3 p-3.5 rounded-xl bg-amber-50/90 border border-amber-200 text-amber-900 text-[11px] leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start space-x-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <strong className="font-bold">Why browser frames share 1 IP:</strong> Web browsers force all in-page video frames onto your single browser IP, so YouTube counts multiple silent frames in one tab as 1 viewer. Use <strong>Audio On (5%)</strong> or launch real separate Chrome proxy profiles below.
+            </div>
+          </div>
+          <div className="flex items-center space-x-2 shrink-0">
+            {config.videoId && (
+              <button
+                type="button"
+                onClick={handleEnableLowAudio}
+                className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] whitespace-nowrap"
+              >
+                Enable 5% Audio
+              </button>
+            )}
+            {config.videoId && (
+              <a
+                href={`https://www.youtube.com/watch?v=${config.videoId}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 font-bold text-[11px] inline-flex items-center space-x-1 whitespace-nowrap"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Watch Page</span>
+              </a>
+            )}
           </div>
         </div>
       </div>
@@ -1058,6 +1125,49 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
                   </span>
                 </div>
               </div>
+            </div>
+          </div>
+
+          {/* Desktop Real-IP Multi-Proxy Launcher Card */}
+          <div className="bg-[#0b172a] border border-slate-800 rounded-2xl p-4 sm:p-5 text-white shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start space-x-3">
+              <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
+                <Terminal className="w-4 h-4 text-cyan-400" />
+              </div>
+              <div>
+                <div className="flex items-center flex-wrap gap-2">
+                  <h3 className="text-sm font-extrabold text-white">Desktop Multi-Proxy Chrome Launcher (Real Separate IPs)</h3>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    {Math.min(activeProxyPool.length, viewers.length || config.concurrentSlots || 10)} Unique Proxies Ready
+                  </span>
+                </div>
+                <p className="text-xs text-slate-300 mt-1 max-w-2xl leading-relaxed">
+                  Launches separate isolated Chrome profiles on your computer, routing each window through its own real proxy from Proxy Manager (with automatic login bridge for authenticated proxies).
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex items-center bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-[11px] font-mono text-cyan-300">
+                <span>node vantage-live-proxy-launcher.mjs</span>
+                <button
+                  type="button"
+                  onClick={handleCopyCommand}
+                  className="ml-2 p-1 rounded hover:bg-slate-800 text-slate-300 hover:text-white"
+                  title="Copy run command"
+                >
+                  {copiedCmd ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleDownloadProxyLauncher}
+                disabled={activeProxyPool.length === 0}
+                className="bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-700 disabled:text-slate-400 text-[#0b172a] font-extrabold text-xs px-4 py-2 rounded-xl flex items-center space-x-1.5 transition-colors shadow-sm"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Launcher</span>
+              </button>
             </div>
           </div>
 
