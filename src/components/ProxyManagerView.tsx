@@ -826,6 +826,44 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadProxyExtensionPack = async () => {
+    const usable = proxies.filter(p => p.status !== 'offline' && p.host && p.port);
+    if (usable.length === 0) {
+      notifyError('No online proxies available to package into Chrome extensions.');
+      return;
+    }
+    try {
+      const payload = usable.slice(0, 50).map(p => ({
+        host: p.host,
+        port: p.port,
+        type: p.type || 'HTTP',
+        username: p.username || '',
+        password: p.password || ''
+      }));
+      const res = await fetch('/api/extension/download-proxy-pack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proxies: payload })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to generate proxy extensions pack.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'vantage-proxy-extensions-pack.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      notify(`Downloaded ${payload.length} pre-configured Chrome proxy extension folder(s). Unzip and Load unpacked in each Chrome profile.`);
+    } catch (err: any) {
+      notifyError(err.message || 'Could not generate proxy extensions pack.');
+    }
+  };
+
   // Counts & Filtering
   const onlineCount = proxies.filter(p => p.status === 'online').length;
   const offlineCount = proxies.filter(p => p.status === 'offline').length;
@@ -918,6 +956,18 @@ export const ProxyManagerView: React.FC<ProxyManagerViewProps> = ({
             <Shuffle className="w-3.5 h-3.5" />
             <span>Rotate & Attach</span>
           </button>
+
+          {proxies.length > 0 && onNavigateTab && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('downloads')}
+              className="bg-[#0b172a] hover:bg-slate-800 text-white font-bold px-3 py-2.5 rounded-xl text-xs flex items-center space-x-1.5 shadow-xs"
+              title="Open the Downloads tab to get the Portable Profile Manager or proxy extensions pack"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Downloads</span>
+            </button>
+          )}
 
           {proxies.length > 0 && (
             <button

@@ -3,6 +3,7 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import tls from 'tls';
+import { buildProfileManagerServerScript, type ProfileManagerProxy } from './profileManagerTemplate.ts';
 
 function parseYouTubeChannelQuery(input: string): string {
   let cleaned = input.trim();
@@ -828,6 +829,92 @@ export function createApiApp() {
     }
   });
 
+  const buildZipBuffer = (files: Array<{ name: string; data: Buffer; mode?: number }>): Buffer => {
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) {
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (buf: Buffer): number => {
+      let crc = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        crc = crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+
+    const localChunks: Buffer[] = [];
+    const centralChunks: Buffer[] = [];
+    let offset = 0;
+
+    for (const file of files) {
+      const nameBuf = Buffer.from(file.name, 'utf8');
+      const data = file.data;
+      const crc = crc32(data);
+
+      const localHeader = Buffer.alloc(30);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);
+      localHeader.writeUInt16LE(0, 6);
+      localHeader.writeUInt16LE(0, 8);
+      localHeader.writeUInt16LE(0, 10);
+      localHeader.writeUInt16LE(0, 12);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(data.length, 18);
+      localHeader.writeUInt32LE(data.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+
+      localChunks.push(localHeader, nameBuf, data);
+
+      const centralHeader = Buffer.alloc(46);
+      centralHeader.writeUInt32LE(0x02014b50, 0);
+      centralHeader.writeUInt16LE(file.mode ? 0x0314 : 20, 4);
+      centralHeader.writeUInt16LE(20, 6);
+      centralHeader.writeUInt16LE(0, 8);
+      centralHeader.writeUInt16LE(0, 10);
+      centralHeader.writeUInt16LE(0, 12);
+      centralHeader.writeUInt16LE(0, 14);
+      centralHeader.writeUInt32LE(crc, 16);
+      centralHeader.writeUInt32LE(data.length, 20);
+      centralHeader.writeUInt32LE(data.length, 24);
+      centralHeader.writeUInt16LE(nameBuf.length, 28);
+      centralHeader.writeUInt16LE(0, 30);
+      centralHeader.writeUInt16LE(0, 32);
+      centralHeader.writeUInt16LE(0, 34);
+      centralHeader.writeUInt16LE(0, 36);
+      centralHeader.writeUInt32LE(file.mode ? (((0o100000 | (file.mode & 0o7777)) << 16) >>> 0) : 0, 38);
+      centralHeader.writeUInt32LE(offset, 42);
+
+      centralChunks.push(centralHeader, nameBuf);
+      offset += localHeader.length + nameBuf.length + data.length;
+    }
+
+    const centralDir = Buffer.concat(centralChunks);
+    const endRecord = Buffer.alloc(22);
+    endRecord.writeUInt32LE(0x06054b50, 0);
+    endRecord.writeUInt16LE(0, 4);
+    endRecord.writeUInt16LE(0, 6);
+    endRecord.writeUInt16LE(files.length, 8);
+    endRecord.writeUInt16LE(files.length, 10);
+    endRecord.writeUInt32LE(centralDir.length, 12);
+    endRecord.writeUInt32LE(offset, 16);
+    endRecord.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localChunks, centralDir, endRecord]);
+  };
+
+  const escapeHtml = (str: string) =>
+    String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
   app.get('/api/extension/download', (_req, res) => {
     try {
       const extDir = path.resolve(process.cwd(), 'public', 'extension');
@@ -838,87 +925,436 @@ export function createApiApp() {
         return res.status(404).json({ error: 'Extension files not found on server.' });
       }
 
-      const crcTable = new Uint32Array(256);
-      for (let n = 0; n < 256; n++) {
-        let c = n;
-        for (let k = 0; k < 8; k++) {
-          c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        }
-        crcTable[n] = c >>> 0;
-      }
-      const crc32 = (buf: Buffer): number => {
-        let crc = 0xffffffff;
-        for (let i = 0; i < buf.length; i++) {
-          crc = crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-        }
-        return (crc ^ 0xffffffff) >>> 0;
-      };
+      const files = fileNames.map(fileName => ({
+        name: `vantage-play-extension/${fileName}`,
+        data: fs.readFileSync(path.join(extDir, fileName))
+      }));
 
-      const localChunks: Buffer[] = [];
-      const centralChunks: Buffer[] = [];
-      let offset = 0;
-
-      for (const fileName of fileNames) {
-        const data = fs.readFileSync(path.join(extDir, fileName));
-        const nameBuf = Buffer.from(`vantage-play-extension/${fileName}`, 'utf8');
-        const crc = crc32(data);
-
-        const localHeader = Buffer.alloc(30);
-        localHeader.writeUInt32LE(0x04034b50, 0);
-        localHeader.writeUInt16LE(20, 4);
-        localHeader.writeUInt16LE(0, 6);
-        localHeader.writeUInt16LE(0, 8);
-        localHeader.writeUInt16LE(0, 10);
-        localHeader.writeUInt16LE(0, 12);
-        localHeader.writeUInt32LE(crc, 14);
-        localHeader.writeUInt32LE(data.length, 18);
-        localHeader.writeUInt32LE(data.length, 22);
-        localHeader.writeUInt16LE(nameBuf.length, 26);
-        localHeader.writeUInt16LE(0, 28);
-
-        localChunks.push(localHeader, nameBuf, data);
-
-        const centralHeader = Buffer.alloc(46);
-        centralHeader.writeUInt32LE(0x02014b50, 0);
-        centralHeader.writeUInt16LE(20, 4);
-        centralHeader.writeUInt16LE(20, 6);
-        centralHeader.writeUInt16LE(0, 8);
-        centralHeader.writeUInt16LE(0, 10);
-        centralHeader.writeUInt16LE(0, 12);
-        centralHeader.writeUInt16LE(0, 14);
-        centralHeader.writeUInt32LE(crc, 16);
-        centralHeader.writeUInt32LE(data.length, 20);
-        centralHeader.writeUInt32LE(data.length, 24);
-        centralHeader.writeUInt16LE(nameBuf.length, 28);
-        centralHeader.writeUInt16LE(0, 30);
-        centralHeader.writeUInt16LE(0, 32);
-        centralHeader.writeUInt16LE(0, 34);
-        centralHeader.writeUInt16LE(0, 36);
-        centralHeader.writeUInt32LE(0, 38);
-        centralHeader.writeUInt32LE(offset, 42);
-
-        centralChunks.push(centralHeader, nameBuf);
-        offset += localHeader.length + nameBuf.length + data.length;
-      }
-
-      const centralDir = Buffer.concat(centralChunks);
-      const endRecord = Buffer.alloc(22);
-      endRecord.writeUInt32LE(0x06054b50, 0);
-      endRecord.writeUInt16LE(0, 4);
-      endRecord.writeUInt16LE(0, 6);
-      endRecord.writeUInt16LE(fileNames.length, 8);
-      endRecord.writeUInt16LE(fileNames.length, 10);
-      endRecord.writeUInt32LE(centralDir.length, 12);
-      endRecord.writeUInt32LE(offset, 16);
-      endRecord.writeUInt16LE(0, 20);
-
-      const zipBuf = Buffer.concat([...localChunks, centralDir, endRecord]);
+      const zipBuf = buildZipBuffer(files);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="vantage-play-extension.zip"');
       res.setHeader('Content-Length', String(zipBuf.length));
       res.send(zipBuf);
     } catch (e: any) {
       res.status(500).json({ error: e.message || 'Failed to package extension archive.' });
+    }
+  });
+
+  app.post('/api/extension/download-proxy-pack', (req, res) => {
+    try {
+      const rawProxies = Array.isArray(req.body?.proxies) ? req.body.proxies : [];
+      const usable = rawProxies
+        .filter((p: any) => p && p.host && p.port)
+        .slice(0, 50)
+        .map((p: any) => {
+          const rawType = String(p.type || 'HTTP').trim().toLowerCase();
+          const scheme = ['http', 'https', 'socks4', 'socks5'].includes(rawType) ? rawType : 'http';
+          const port = Number(p.port);
+          return {
+            scheme,
+            host: String(p.host).trim(),
+            port: Number.isFinite(port) && port > 0 && port <= 65535 ? port : 80,
+            username: p.username ? String(p.username).trim() : '',
+            password: p.password ? String(p.password) : ''
+          };
+        })
+        .filter((p: any) => Boolean(p.host));
+
+      if (usable.length === 0) {
+        return res.status(400).json({ error: 'No valid proxies provided to package.' });
+      }
+
+      const zipFiles: Array<{ name: string; data: Buffer }> = [];
+      const readmeLines = [
+        'Vantage Play — Ready-to-Load Per-Profile Chrome Proxy Extensions',
+        '================================================================',
+        '',
+        `Included folders: ${usable.length} proxy extension(s) (one per Chrome profile).`,
+        '',
+        'How to install in your existing logged-in Chrome profiles:',
+        '1. Unzip this entire archive to a permanent folder (do NOT delete it later).',
+        '2. Open Chrome Profile #1 -> go to chrome://extensions -> turn ON Developer mode.',
+        '3. Click "Load unpacked" and select the folder "proxy_01_...".',
+        '   It activates immediately with no IP/port/password typing needed!',
+        '4. Repeat for Profile #2 -> "proxy_02_...", Profile #3 -> "proxy_03_...", etc.',
+        '',
+        'Each extension popup includes an ON/OFF toggle to pause or re-enable its proxy anytime.',
+        '',
+        'Note: Chrome only supports automatic username/password login on HTTP/HTTPS proxies.',
+        'For SOCKS4/SOCKS5 proxies with passwords, use Option 1 (Desktop Proxy Launcher).',
+        '',
+        'Folders in this pack:'
+      ];
+
+      usable.forEach((proxy: { scheme: string; host: string; port: number; username: string; password: string }, idx: number) => {
+        const num = String(idx + 1).padStart(2, '0');
+        const safeHost = proxy.host.replace(/[^a-zA-Z0-9.-]/g, '-').slice(0, 32);
+        const folderName = `vantage-proxy-pack/proxy_${num}_${safeHost}_${proxy.port}`;
+        const hasAuth = Boolean(proxy.username) && (proxy.scheme === 'http' || proxy.scheme === 'https');
+        const socksAuthWarning = Boolean(proxy.username) && (proxy.scheme === 'socks4' || proxy.scheme === 'socks5');
+
+        readmeLines.push(`  - proxy_${num}_${safeHost}_${proxy.port}  (${proxy.scheme.toUpperCase()} ${proxy.host}:${proxy.port}${hasAuth ? ' [auto-auth]' : ''})`);
+
+        const permissions = hasAuth
+          ? ['proxy', 'storage', 'webRequest', 'webRequestAuthProvider']
+          : ['proxy', 'storage'];
+
+        const manifest: Record<string, any> = {
+          manifest_version: 3,
+          name: `Vantage Proxy #${num} (${proxy.host}:${proxy.port})`,
+          version: '1.0.0',
+          description: `Pre-configured ${proxy.scheme.toUpperCase()} proxy extension for Chrome Profile #${num}.`,
+          permissions,
+          host_permissions: ['<all_urls>'],
+          background: {
+            service_worker: 'background.js'
+          },
+          action: {
+            default_popup: 'popup.html',
+            default_title: `Vantage Proxy #${num}`
+          }
+        };
+
+        const cfgJson = JSON.stringify({
+          scheme: proxy.scheme,
+          host: proxy.host,
+          port: proxy.port,
+          username: proxy.username,
+          password: proxy.password,
+          hasAuth
+        });
+
+        const backgroundJs = `const PROXY_CFG = ${cfgJson};
+
+function applyProxySettings() {
+  chrome.proxy.settings.set(
+    {
+      value: {
+        mode: 'fixed_servers',
+        rules: {
+          singleProxy: {
+            scheme: PROXY_CFG.scheme,
+            host: PROXY_CFG.host,
+            port: PROXY_CFG.port
+          },
+          bypassList: ['localhost', '127.0.0.1']
+        }
+      },
+      scope: 'regular'
+    },
+    () => {}
+  );
+}
+
+function clearProxySettings() {
+  chrome.proxy.settings.clear({ scope: 'regular' }, () => {});
+}
+
+function syncFromStorage() {
+  chrome.storage.local.get({ enabled: true }, (data) => {
+    if (data.enabled) {
+      applyProxySettings();
+    } else {
+      clearProxySettings();
+    }
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.local.set({ enabled: true }, () => applyProxySettings());
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  syncFromStorage();
+});
+
+syncFromStorage();
+${hasAuth ? `
+chrome.webRequest.onAuthRequired.addListener(
+  (details, callback) => {
+    if (details && details.isProxy) {
+      callback({
+        authCredentials: {
+          username: PROXY_CFG.username,
+          password: PROXY_CFG.password
+        }
+      });
+      return;
+    }
+    callback({});
+  },
+  { urls: ['<all_urls>'] },
+  ['asyncBlocking']
+);
+` : ''}
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.action === 'getStatus') {
+    chrome.storage.local.get({ enabled: true }, (data) => {
+      sendResponse({ enabled: Boolean(data.enabled), scheme: PROXY_CFG.scheme.toUpperCase(), host: PROXY_CFG.host, port: PROXY_CFG.port, hasAuth: PROXY_CFG.hasAuth });
+    });
+    return true;
+  }
+  if (msg && msg.action === 'toggle') {
+    const next = Boolean(msg.enabled);
+    chrome.storage.local.set({ enabled: next }, () => {
+      if (next) applyProxySettings();
+      else clearProxySettings();
+      sendResponse({ enabled: next });
+    });
+    return true;
+  }
+});
+`;
+
+        const popupHtml = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Vantage Proxy #${num}</title>
+  <style>
+    body { font-family: system-ui, sans-serif; width: 270px; padding: 14px; margin: 0; background: #0b172a; color: #f8fafc; }
+    h2 { font-size: 13px; margin: 0 0 4px 0; color: #38bdf8; }
+    .meta { font-size: 11px; color: #cbd5e1; font-family: monospace; background: #132238; padding: 8px 10px; border-radius: 8px; margin: 10px 0; word-break: break-all; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+    .badge { font-size: 11px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #10b981; }
+    .dot.off { background: #64748b; }
+    button { border: 0; border-radius: 8px; padding: 7px 12px; font-size: 11px; font-weight: 700; cursor: pointer; background: #0ea5e9; color: #0b172a; }
+    button.off { background: #334155; color: #e2e8f0; }
+    .warn { font-size: 10px; color: #fcd34d; margin-top: 8px; line-height: 1.35; }
+  </style>
+</head>
+<body>
+  <h2>Vantage Proxy #${num}</h2>
+  <div class="meta">${escapeHtml(proxy.scheme.toUpperCase())}://${escapeHtml(proxy.host)}:${proxy.port}${hasAuth ? '<br>Auto-login enabled' : ''}</div>
+  <div class="row">
+    <div class="badge"><span id="dot" class="dot"></span><span id="stateText">Proxy Active</span></div>
+    <button id="toggleBtn" type="button">Turn Off</button>
+  </div>
+  ${socksAuthWarning ? '<div class="warn">Note: Chrome ignores proxy passwords for SOCKS4/SOCKS5 extensions.</div>' : ''}
+  <script src="popup.js"></script>
+</body>
+</html>
+`;
+
+        const popupJs = `const dot = document.getElementById('dot');
+const stateText = document.getElementById('stateText');
+const toggleBtn = document.getElementById('toggleBtn');
+let isEnabled = true;
+
+function render(enabled) {
+  isEnabled = Boolean(enabled);
+  dot.className = isEnabled ? 'dot' : 'dot off';
+  stateText.textContent = isEnabled ? 'Proxy Active' : 'Proxy Off (Direct)';
+  toggleBtn.textContent = isEnabled ? 'Turn Off' : 'Turn On';
+  toggleBtn.className = isEnabled ? '' : 'off';
+}
+
+chrome.runtime.sendMessage({ action: 'getStatus' }, (res) => {
+  if (res && typeof res.enabled === 'boolean') render(res.enabled);
+});
+
+toggleBtn.addEventListener('click', () => {
+  chrome.runtime.sendMessage({ action: 'toggle', enabled: !isEnabled }, (res) => {
+    if (res && typeof res.enabled === 'boolean') render(res.enabled);
+  });
+});
+`;
+
+        zipFiles.push(
+          { name: `${folderName}/manifest.json`, data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
+          { name: `${folderName}/background.js`, data: Buffer.from(backgroundJs, 'utf8') },
+          { name: `${folderName}/popup.html`, data: Buffer.from(popupHtml, 'utf8') },
+          { name: `${folderName}/popup.js`, data: Buffer.from(popupJs, 'utf8') }
+        );
+      });
+
+      zipFiles.unshift({
+        name: 'vantage-proxy-pack/README.txt',
+        data: Buffer.from(readmeLines.join('\n'), 'utf8')
+      });
+
+      const zipBuf = buildZipBuffer(zipFiles);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="vantage-proxy-extensions-pack.zip"');
+      res.setHeader('Content-Length', String(zipBuf.length));
+      res.send(zipBuf);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message || 'Failed to generate proxy extension pack.' });
+    }
+  });
+
+  app.post('/api/extension/download-profile-manager', (req, res) => {
+    try {
+      const rawProxies = Array.isArray(req.body?.proxies) ? req.body.proxies : [];
+      const usable: ProfileManagerProxy[] = rawProxies
+        .filter((p: any) => p && p.host && p.port)
+        .slice(0, 50)
+        .map((p: any) => {
+          const rawType = String(p.type || 'HTTP').trim().toLowerCase();
+          const scheme = (['http', 'https', 'socks4', 'socks5'].includes(rawType)
+            ? rawType
+            : 'http') as ProfileManagerProxy['scheme'];
+          const port = Number(p.port);
+          return {
+            scheme,
+            host: String(p.host).trim(),
+            port: Number.isFinite(port) && port > 0 && port <= 65535 ? port : 80,
+            username: p.username ? String(p.username).trim() : '',
+            password: p.password ? String(p.password) : ''
+          };
+        })
+        .filter((p: ProfileManagerProxy) => Boolean(p.host));
+
+      const rawCount = Number(req.body?.profileCount);
+      const profileCount = Math.max(1, Math.min(50, Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : Math.max(10, usable.length || 10)));
+      const defaultVideoUrl = typeof req.body?.videoUrl === 'string' ? req.body.videoUrl.trim() : '';
+
+      const serverScript = buildProfileManagerServerScript();
+      const proxiesJson = JSON.stringify(
+        {
+          defaultVideoUrl,
+          profileCount,
+          proxies: usable
+        },
+        null,
+        2
+      );
+
+      const startSh = `#!/usr/bin/env bash
+cd "$(dirname "$0")" || exit 1
+export PATH="$PATH:/usr/local/bin:$HOME/.nvm/versions/node/$(ls "$HOME/.nvm/versions/node" 2>/dev/null | sort -V | tail -n1)/bin"
+if ! command -v node >/dev/null 2>&1; then
+  echo "Node.js is required. Install Node.js 18+ from https://nodejs.org and try again."
+  [ -t 0 ] && read -r -p "Press Enter to close..." _
+  exit 1
+fi
+if ! node --check "./server.mjs" >/dev/null 2>&1; then
+  echo "ERROR: server.mjs looks incomplete or damaged. Please re-download server.mjs from the Downloads tab."
+  node --check "./server.mjs"
+  [ -t 0 ] && read -r -p "Press Enter to close..." _
+  exit 1
+fi
+# Stop any previous Profile Manager server in case an older version is still running
+pkill -f "$(pwd)/server.mjs" >/dev/null 2>&1 || true
+node "./server.mjs"
+EXIT_CODE=$?
+if [ "$EXIT_CODE" -ne 0 ] && [ -t 0 ]; then
+  echo ""
+  echo "Profile Manager exited with code $EXIT_CODE."
+  read -r -p "Press Enter to close..." _
+fi
+exit "$EXIT_CODE"
+`;
+
+      const startDesktop = `[Desktop Entry]
+Type=Application
+Name=Vantage Profile Manager
+Comment=Launch Vantage Play Portable Profile Manager
+Exec=sh -c 'cd "$(dirname "$1")" && exec bash ./Start-Profile-Manager.sh' _ %k
+Terminal=true
+Icon=utilities-terminal
+Categories=Utility;Network;
+`;
+
+      const startCommand = `#!/usr/bin/env bash
+cd "$(dirname "$0")" || exit 1
+export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:$HOME/.nvm/versions/node/$(ls "$HOME/.nvm/versions/node" 2>/dev/null | sort -V | tail -n1)/bin"
+if ! command -v node >/dev/null 2>&1; then
+  echo "Node.js is required. Install Node.js 18+ from https://nodejs.org and try again."
+  read -r -p "Press Enter to close..." _
+  exit 1
+fi
+if ! node --check "./server.mjs" >/dev/null 2>&1; then
+  echo "ERROR: server.mjs looks incomplete or damaged. Please re-download server.mjs from the Downloads tab."
+  node --check "./server.mjs"
+  read -r -p "Press Enter to close..." _
+  exit 1
+fi
+pkill -f "$(pwd)/server.mjs" >/dev/null 2>&1 || true
+node "./server.mjs"
+`;
+
+      const startBat = `@echo off\r\ncd /d "%~dp0"\r\nwhere node >nul 2>nul\r\nif errorlevel 1 (\r\n  echo Node.js is required. Install Node.js 18+ from https://nodejs.org and try again.\r\n  pause\r\n  exit /b 1\r\n)\r\nnode ".\\server.mjs"\r\npause\r\n`;
+
+      const readme = [
+        'Vantage Play — Portable Desktop Profile Manager (Full Folder)',
+        '=============================================================',
+        '',
+        'Everything lives inside THIS ONE folder:',
+        '- ./profiles/            Isolated Chrome profiles (one per email account)',
+        '- ./proxies.json         Your imported proxies (NO Chrome extensions needed)',
+        '- ./manager-state.json   Profile count, video link, and proxy assignments',
+        '- ./launchers/           Optional per-profile shortcut launchers',
+        '- ./chrome/              Optional portable Chrome/Chromium folder (used first if present)',
+        '- ./server.mjs           The Profile Manager app (safe to replace alone during future updates)',
+        '',
+        'How to start:',
+        '1. Unzip this folder to a permanent location (e.g. ~/Downloads/vantage-profile-manager).',
+        '2. Start the launcher:',
+        '   - Linux:   Open Terminal inside this folder and run:',
+        '              chmod +x Start-Profile-Manager.sh && ./Start-Profile-Manager.sh',
+        '              (or run directly: node ./server.mjs)',
+        '   - macOS:   Double-click Start-Profile-Manager.command',
+        '   - Windows: Double-click Start-Profile-Manager.bat',
+        '3. Your browser opens automatically to http://127.0.0.1:4789',
+        '',
+        'Features included:',
+        '- HTTP, HTTPS, SOCKS4/4a, and SOCKS5 support (with or without username/password)',
+        '- Test All Proxies with live progress bar and Stop button',
+        '- Optional HTTPS YouTube reachability check (detects blocks, CAPTCHA & sign-in flags)',
+        '- Remove Dead & Assign Alive (keeps fastest working proxies, optional "only YouTube OK")',
+        '- Sticky signed-in profiles so working IPs stay pinned to already logged-in accounts',
+        '- Full Proxy List inspector with per-proxy delete and one-click Swap (↻) on each card',
+        '',
+        'Safe future updates:',
+        '- When upgrading later, replace ONLY server.mjs inside your existing folder.',
+        '- Never delete ./profiles/, ./proxies.json, or ./manager-state.json — your logins stay safe.',
+        '',
+        'Moving to another computer:',
+        '- On the same PC/backup, copying this entire folder keeps everything together.',
+        '- Across DIFFERENT computers or OSes (e.g. Linux to Windows), Chrome encrypts logins with the OS keyring,',
+        '  so you will usually need to sign in once again on the new machine.',
+        '  (Linux users creating brand-new profiles can opt into Linux Portable Login Mode inside the dashboard.)',
+        '',
+        `Bundled proxies: ${usable.length}`,
+        `Initial profile count: ${profileCount}`,
+        '',
+        'Privacy note:',
+        'All profiles stay strictly on your own computer inside ./profiles/.',
+        'The local server binds only to 127.0.0.1 and never reads or copies cookie values.',
+        ''
+      ].join('\n');
+
+      const zipBuf = buildZipBuffer([
+        { name: 'vantage-profile-manager/server.mjs', data: Buffer.from(serverScript, 'utf8'), mode: 0o755 },
+        { name: 'vantage-profile-manager/proxies.json', data: Buffer.from(proxiesJson, 'utf8') },
+        { name: 'vantage-profile-manager/Start-Profile-Manager.sh', data: Buffer.from(startSh, 'utf8'), mode: 0o755 },
+        { name: 'vantage-profile-manager/Vantage-Profile-Manager.desktop', data: Buffer.from(startDesktop, 'utf8'), mode: 0o755 },
+        { name: 'vantage-profile-manager/Start-Profile-Manager.command', data: Buffer.from(startCommand, 'utf8'), mode: 0o755 },
+        { name: 'vantage-profile-manager/Start-Profile-Manager.bat', data: Buffer.from(startBat, 'utf8') },
+        { name: 'vantage-profile-manager/README.txt', data: Buffer.from(readme, 'utf8') }
+      ]);
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="vantage-profile-manager.zip"');
+      res.setHeader('Content-Length', String(zipBuf.length));
+      res.send(zipBuf);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message || 'Failed to generate Profile Manager package.' });
+    }
+  });
+
+  app.get('/api/extension/download-profile-manager-server', (_req, res) => {
+    try {
+      const serverScript = buildProfileManagerServerScript();
+      const buf = Buffer.from(serverScript, 'utf8');
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="server.mjs"');
+      res.setHeader('Content-Length', String(buf.length));
+      res.send(buf);
+    } catch (e: any) {
+      res.status(500).json({ error: e.message || 'Failed to generate server.mjs.' });
     }
   });
 

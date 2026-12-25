@@ -9,6 +9,7 @@ import { ProxyManagerView, parseProxyLines } from './components/ProxyManagerView
 import { QueueView } from './components/QueueView';
 import { PlaybackHistoryView } from './components/PlaybackHistoryView';
 import { ReportsView } from './components/ReportsView';
+import { DownloadsView } from './components/DownloadsView';
 import { SettingsView } from './components/SettingsView';
 import { Player, VideoItem, ConnectedChannel, RecentEvent, PlaybackHistoryRecord, AppSettings, ProxyItem, ChannelViewSnapshot, LiveStreamConfig, LiveViewerSlot } from './types';
 import { initialSettings } from './mockData';
@@ -2082,7 +2083,8 @@ export default function App() {
             activeTab === 'proxies' ? 'Proxy Manager' :
             activeTab === 'queue' ? 'Video Queue' :
             activeTab === 'history' ? 'Playback History' :
-            activeTab === 'reports' ? 'Playback Reports' : 'Application Settings'
+            activeTab === 'reports' ? 'Playback Reports' :
+            activeTab === 'downloads' ? 'Downloads Center' : 'Application Settings'
           }
           subtitle={
             activeTab === 'overview' ? 'Control and monitor your multi-player video playback.' :
@@ -2092,7 +2094,8 @@ export default function App() {
             activeTab === 'proxies' ? 'Upload, manage, and assign proxies across active player slots.' :
             activeTab === 'queue' ? 'Manage individual player queues and random rotation.' :
             activeTab === 'history' ? 'Review session logs, duration, and completion statuses.' :
-            activeTab === 'reports' ? 'Analyze watch time and performance metrics.' : 'Adjust global preferences and account settings.'
+            activeTab === 'reports' ? 'Analyze watch time and performance metrics.' :
+            activeTab === 'downloads' ? 'All desktop launchers, portable profile manager, and Chrome extensions in one place.' : 'Adjust global preferences and account settings.'
           }
           onRefresh={handleRefreshAll}
           setMobileOpen={setMobileOpen}
@@ -2226,6 +2229,15 @@ export default function App() {
               players={players}
               videos={videos}
               history={history}
+            />
+          )}
+
+          {activeTab === 'downloads' && (
+            <DownloadsView
+              proxies={proxies}
+              liveConfig={liveConfig}
+              playerCount={players.length}
+              onNavigateTab={setActiveTab}
             />
           )}
 

@@ -9,7 +9,8 @@ import {
   Settings, 
   PlayCircle,
   Globe,
-  Radio
+  Radio,
+  Download
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -29,6 +30,7 @@ export const navItems = [
   { id: 'queue', label: 'Queue', icon: ListVideo },
   { id: 'history', label: 'Playback History', icon: History },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
+  { id: 'downloads', label: 'Downloads', icon: Download },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

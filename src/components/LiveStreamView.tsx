@@ -385,6 +385,8 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
   const [expandedViewerId, setExpandedViewerId] = useState<string | null>(null);
   const [isRefreshingStats, setIsRefreshingStats] = useState<boolean>(false);
   const [copiedCmd, setCopiedCmd] = useState<'proxy' | 'existing' | null>(null);
+  const [isDownloadingPack, setIsDownloadingPack] = useState<boolean>(false);
+  const [isDownloadingPM, setIsDownloadingPM] = useState<boolean>(false);
   const lastUnmuteAttemptRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -807,6 +809,91 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
     }
   };
 
+  const handleDownloadProxyExtensionPack = async () => {
+    if (activeProxyPool.length === 0) {
+      setErrorMsg('No active proxies available. Add or enable proxies in Proxy Manager first.');
+      return;
+    }
+    setIsDownloadingPack(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const payload = activeProxyPool.slice(0, 50).map(p => ({
+        host: p.host,
+        port: p.port,
+        type: p.type || 'HTTP',
+        username: p.username || '',
+        password: p.password || ''
+      }));
+      const res = await fetch('/api/extension/download-proxy-pack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proxies: payload })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Could not generate proxy extension pack.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'vantage-proxy-extensions-pack.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setSuccessMsg(`Downloaded ${payload.length} pre-configured proxy extension folder(s). Unzip once, then click Load unpacked in each Chrome profile.`);
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to download proxy extensions pack.');
+    } finally {
+      setIsDownloadingPack(false);
+    }
+  };
+
+  const handleDownloadProfileManager = async () => {
+    setIsDownloadingPM(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const payload = activeProxyPool.slice(0, 50).map(p => ({
+        host: p.host,
+        port: p.port,
+        type: p.type || 'HTTP',
+        username: p.username || '',
+        password: p.password || ''
+      }));
+      const videoUrl = config.videoId
+        ? `https://www.youtube.com/watch?v=${config.videoId}`
+        : (urlInput || config.streamUrl || '').trim();
+      const profileCount = Math.max(1, Math.min(50, viewers.length || config.concurrentSlots || 10));
+
+      const res = await fetch('/api/extension/download-profile-manager', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proxies: payload, profileCount, videoUrl })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Could not generate Profile Manager app.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'vantage-profile-manager.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setSuccessMsg('Downloaded vantage-profile-manager.zip. Unzip it and double-click Start-Profile-Manager.sh (or .bat / .command) to open the sign-in dashboard.');
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Failed to download Profile Manager app.');
+    } finally {
+      setIsDownloadingPM(false);
+    }
+  };
+
   const handleOpenLiveTabsViaExtension = () => {
     if (!config.videoId) return;
     const count = Math.max(1, Math.min(25, viewers.length || config.concurrentSlots || 5));
@@ -1042,15 +1129,15 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
                 Open Chrome Tabs
               </button>
             )}
-            {config.videoId && (
-              <a
-                href="/api/extension/download"
-                download="vantage-play-extension.zip"
+            {config.videoId && onNavigateTab && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab('downloads')}
                 className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] inline-flex items-center space-x-1 whitespace-nowrap"
               >
                 <Download className="w-3 h-3" />
-                <span>Extension v1.2.0 (.zip)</span>
-              </a>
+                <span>Downloads</span>
+              </button>
             )}
             {config.videoId && (
               <a
@@ -1231,103 +1318,35 @@ export const LiveStreamView: React.FC<LiveStreamViewProps> = ({
             ))}
           </div>
 
-          {/* Desktop Real-IP Multi-Proxy Launcher Card */}
-          <div className="bg-[#0b172a] border border-slate-800 rounded-2xl p-5 text-white shadow-sm space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div className="flex items-start space-x-3">
-                <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
-                  <Terminal className="w-4 h-4 text-cyan-400" />
-                </div>
-                <div>
-                  <div className="flex items-center flex-wrap gap-2">
-                    <h3 className="text-sm font-extrabold text-white">Desktop Chrome Launcher</h3>
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                      {Math.min(activeProxyPool.length, viewers.length || config.concurrentSlots || 10)} Unique Proxies Ready
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                    Click <strong>Download Launcher</strong> once, then copy either command below into your Terminal.
-                  </p>
-                </div>
+          {/* Consolidated Downloads Pointer Card */}
+          <div className="bg-[#0b172a] border border-slate-800 rounded-2xl p-5 text-white shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start space-x-3">
+              <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
+                <Download className="w-4 h-4 text-cyan-400" />
               </div>
+              <div>
+                <div className="flex items-center flex-wrap gap-2">
+                  <h3 className="text-sm font-extrabold text-white">Desktop Tools &amp; Downloads</h3>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    {Math.min(activeProxyPool.length, viewers.length || config.concurrentSlots || 10)} Unique Proxies Ready
+                  </span>
+                </div>
+                <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                  All downloads — the <strong>Portable Profile Manager</strong>, terminal launcher script, proxy extensions pack, and tab controller extension — are now organized in one place inside the <strong>Downloads</strong> tab.
+                </p>
+              </div>
+            </div>
 
+            {onNavigateTab && (
               <button
                 type="button"
-                onClick={handleDownloadProxyLauncher}
+                onClick={() => onNavigateTab('downloads')}
                 className="bg-cyan-500 hover:bg-cyan-400 text-[#0b172a] font-extrabold text-xs px-4 py-2.5 rounded-xl flex items-center justify-center space-x-1.5 transition-colors shadow-sm shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download Launcher</span>
+                <span>Open Downloads</span>
               </button>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
-              {/* Command 1: Separate Proxy Windows */}
-              <div className="bg-slate-900/90 border border-slate-700/90 rounded-xl p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold text-cyan-300">
-                    Option 1 — Proxy Windows (Saved in ~/.vantage-live-profiles)
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400">
-                  Opens isolated windows through each proxy IP from Proxy Manager. Sign in once per window and it stays saved.
-                </p>
-                <div className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-[11px] font-mono text-cyan-200">
-                  <span className="truncate">{proxyLauncherCmd}</span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyCommand('proxy')}
-                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-sans text-[10px] font-bold flex items-center space-x-1 shrink-0"
-                    title="Copy Proxy Windows command"
-                  >
-                    {copiedCmd === 'proxy' ? (
-                      <>
-                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                        <span className="text-emerald-300">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {/* Command 2: Existing Logged-in Chrome Profiles */}
-              <div className="bg-slate-900/90 border border-slate-700/90 rounded-xl p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold text-emerald-300">
-                    Option 2 — Your Existing Logged-in Chrome Profiles
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400">
-                  Opens your existing Chrome profiles (Default, Profile 1, Profile 2...) straight to this video link automatically.
-                </p>
-                <div className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-[11px] font-mono text-emerald-200">
-                  <span className="truncate">{existingProfilesCmd}</span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyCommand('existing')}
-                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-sans text-[10px] font-bold flex items-center space-x-1 shrink-0"
-                    title="Copy Existing Profiles command"
-                  >
-                    {copiedCmd === 'existing' ? (
-                      <>
-                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                        <span className="text-emerald-300">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-            </div>
+            )}
           </div>
         </>
       ) : (
