@@ -28,7 +28,7 @@ import tls from 'node:tls';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -41,6 +41,7 @@ const LAUNCHERS_DIR = path.join(__dirname, 'launchers');
 const PROXIES_FILE = path.join(__dirname, 'proxies.json');
 const PORTABLE_CHROME_DIR = path.join(__dirname, 'chrome');
 const PID_FILE = path.join(__dirname, 'manager.pid');
+const IMPORT_JOB_FILE = path.join(__dirname, 'import-chrome-progress.json');
 const LEGACY_ROOT = path.join(os.homedir(), '.vantage-live-profiles');
 
 fs.mkdirSync(PROFILE_ROOT, { recursive: true });
@@ -48,6 +49,31 @@ fs.mkdirSync(LAUNCHERS_DIR, { recursive: true });
 
 // In-memory cache of IP/location + YouTube checks keyed by "scheme://user@host:port" or "direct"
 const proxyCheckCache = new Map();
+let hostPublicIp = null; // { ip, country, countryCode, city, isp, checkedAt }
+let hostIpFetching = null;
+
+async function getHostPublicIp() {
+  if (hostPublicIp && Date.now() - (hostPublicIp.checkedAt || 0) < 300000) return hostPublicIp;
+  if (hostIpFetching) return hostIpFetching;
+  hostIpFetching = (async () => {
+    try {
+      const res = await checkProxyIpOnly(null, 6000);
+      if (res && res.ok && res.ip) {
+        hostPublicIp = {
+          ip: res.ip,
+          country: res.country || '',
+          countryCode: res.countryCode || '',
+          city: res.city || '',
+          isp: res.isp || '',
+          checkedAt: Date.now()
+        };
+      }
+    } catch {}
+    hostIpFetching = null;
+    return hostPublicIp;
+  })();
+  return hostIpFetching;
+}
 
 function proxyKey(proxy) {
   if (!proxy) return 'direct';
@@ -86,13 +112,16 @@ function saveProxies(proxies, extra) {
 }
 
 const VALID_FILTER_MODES = ['all_rotate', 'socks5', 'socks4', 'socks_all', 'http', 'https', 'http_all'];
-const VALID_TILE_LAYOUTS = ['auto', '2x2', '3x3', '4x4', 'off'];
+const VALID_TILE_LAYOUTS = ['auto', 'mobile_row', 'phone_farm_auto', '2x2', '3x3', '4x4', '5x2', '6x2', '8x2', '10x1', '10x2', '10x3', '10x4', '10x5', '12x4', '15x4', '20x5', '25x4', '10x10', 'off'];
+const VALID_SEARCH_ENGINES = ['google', 'youtube', 'bing', 'duckduckgo'];
 const GROUP_COLOR_PALETTE = ['#22d3ee', '#34d399', '#fbbf24', '#a78bfa', '#f472b6', '#60a5fa', '#fb923c', '#2dd4bf'];
 
-// In-memory disk size cache & clean auto-close timer
+// In-memory disk size cache, clean auto-close timer, and sequential launch queue
 const diskSizeCache = new Map(); // idx -> { totalBytes, cacheBytes, checkedAt }
 let autoCloseTimer = null;
 let autoCloseEndsAt = 0;
+let activeLaunchJob = null;
+let launchCancelRequested = false;
 
 function sanitizeList(arr, mapper, limit) {
   if (!Array.isArray(arr)) return [];
@@ -112,6 +141,7 @@ function loadState() {
     const dvm = ['desktop', 'android', 'iphone'].includes(parsed.defaultViewMode) ? parsed.defaultViewMode : 'desktop';
     const pfm = VALID_FILTER_MODES.includes(parsed.proxyFilterMode) ? parsed.proxyFilterMode : 'all_rotate';
     const tl = VALID_TILE_LAYOUTS.includes(parsed.tileLayout) ? parsed.tileLayout : 'auto';
+    const lvo = ['', 'android', 'iphone', 'desktop'].includes(parsed.launchViewOverride) ? parsed.launchViewOverride : '';
     const savedLinks = sanitizeList(parsed.savedLinks, (x) => {
       if (!x || typeof x.url !== 'string' || !x.url.trim()) return null;
       return { id: String(x.id || ('lnk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6))), label: String(x.label || '').trim().slice(0, 60) || 'Saved Link', url: x.url.trim().slice(0, 500) };
@@ -122,17 +152,25 @@ function loadState() {
     }, 100);
     const groupColors = parsed.groupColors && typeof parsed.groupColors === 'object' ? parsed.groupColors : {};
     return {
-      profileCount: Math.max(1, Math.min(50, Number(parsed.profileCount) || 10)),
+      profileCount: Math.max(1, Math.min(500, Number(parsed.profileCount) || 10)),
       videoUrl: String(parsed.videoUrl || ''),
       defaultViewMode: dvm,
+      launchViewOverride: lvo,
       proxyFilterMode: pfm,
       rotateOnLaunch: Boolean(parsed.rotateOnLaunch),
       portableBasicStore: Boolean(parsed.portableBasicStore),
       tileLayout: tl,
+      tileCompactApp: parsed.tileCompactApp !== undefined ? Boolean(parsed.tileCompactApp) : true,
+      tileCustomW: Number.isFinite(Number(parsed.tileCustomW)) && Number(parsed.tileCustomW) > 0 ? Math.max(60, Math.min(1200, Math.round(Number(parsed.tileCustomW)))) : 0,
+      tileCustomH: Number.isFinite(Number(parsed.tileCustomH)) && Number(parsed.tileCustomH) > 0 ? Math.max(80, Math.min(1400, Math.round(Number(parsed.tileCustomH)))) : 0,
+      mobileScaleFactor: Number.isFinite(Number(parsed.mobileScaleFactor)) && Number(parsed.mobileScaleFactor) > 0 ? Math.max(0.2, Math.min(1.5, Number(parsed.mobileScaleFactor))) : 0,
+      autoCleanCacheOnExit: Boolean(parsed.autoCleanCacheOnExit),
+      searchEngine: VALID_SEARCH_ENGINES.includes(parsed.searchEngine) ? parsed.searchEngine : 'google',
       screenWidth: Math.max(800, Math.min(7680, Number(parsed.screenWidth) || 1920)),
       screenHeight: Math.max(600, Math.min(4320, Number(parsed.screenHeight) || 1080)),
       batchSize: Math.max(1, Math.min(25, Number(parsed.batchSize) || 5)),
       batchDelaySec: Math.max(0, Math.min(30, Number.isFinite(Number(parsed.batchDelaySec)) ? Number(parsed.batchDelaySec) : 2)),
+      staggerDelaySec: Math.max(0, Math.min(30, Number.isFinite(Number(parsed.staggerDelaySec)) ? Number(parsed.staggerDelaySec) : 3)),
       savedLinks,
       snippets,
       groupColors,
@@ -142,17 +180,25 @@ function loadState() {
     const pf = loadProxiesFile();
     const pCount = Math.max(pf.profileCount || 0, pf.proxies.length || 0, 10);
     return {
-      profileCount: Math.min(50, pCount),
+      profileCount: Math.min(500, pCount),
       videoUrl: String(pf.defaultVideoUrl || ''),
       defaultViewMode: 'desktop',
+      launchViewOverride: '',
       proxyFilterMode: 'all_rotate',
       rotateOnLaunch: false,
       portableBasicStore: false,
       tileLayout: 'auto',
+      tileCompactApp: true,
+      tileCustomW: 0,
+      tileCustomH: 0,
+      mobileScaleFactor: 0,
+      autoCleanCacheOnExit: false,
+      searchEngine: 'google',
       screenWidth: 1920,
       screenHeight: 1080,
       batchSize: 5,
       batchDelaySec: 2,
+      staggerDelaySec: 3,
       savedLinks: [],
       snippets: [],
       groupColors: {},
@@ -423,15 +469,16 @@ function buildSocks4ConnectPacket(host, port, userId) {
   return req;
 }
 
-// Open a raw connected TCP tunnel socket to targetHost:targetPort via HTTP/HTTPS/SOCKS4/SOCKS5 or direct
-function openTunnelSocket(proxy, targetHost, targetPort, timeoutMs) {
+// Open a raw connected TCP/TLS tunnel socket to targetHost:targetPort via HTTP/HTTPS/SOCKS4/SOCKS5 or direct
+function openTunnelSocketViaScheme(proxy, scheme, targetHost, targetPort, timeoutMs, useTlsWrap) {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let sock = null;
     const finishErr = (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { sock.destroy(); } catch {}
+      try { if (sock) sock.destroy(); } catch {}
       reject(err instanceof Error ? err : new Error(String(err || 'Tunnel failed')));
     };
     const finishOk = (extraBuf) => {
@@ -454,8 +501,7 @@ function openTunnelSocket(proxy, targetHost, targetPort, timeoutMs) {
       return;
     }
 
-    const scheme = String(proxy.scheme || 'http').toLowerCase();
-    const sock = net.connect(proxy.port, proxy.host, () => {
+    const onConnected = () => {
       if (scheme === 'socks5') {
         const hasAuth = Boolean(proxy.username);
         sock.write(Buffer.from(hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]));
@@ -468,7 +514,11 @@ function openTunnelSocket(proxy, targetHost, targetPort, timeoutMs) {
         const target = targetHost + ':' + targetPort;
         sock.write('CONNECT ' + target + ' HTTP/1.1\\r\\nHost: ' + target + '\\r\\n' + authHeader + 'Connection: keep-alive\\r\\n\\r\\n');
       }
-    });
+    };
+
+    sock = useTlsWrap
+      ? tls.connect({ host: proxy.host, port: proxy.port, servername: proxy.host, rejectUnauthorized: false }, onConnected)
+      : net.connect(proxy.port, proxy.host, onConnected);
 
     let stage = scheme === 'socks5' ? 's5_greet' : scheme === 'socks4' ? 's4_resp' : 'http_resp';
     let buf = Buffer.alloc(0);
@@ -571,24 +621,49 @@ function openTunnelSocket(proxy, targetHost, targetPort, timeoutMs) {
   });
 }
 
-function connectClientViaProxy(proxy, targetHost, targetPort, clientSocket, head) {
-  openTunnelSocket(proxy, targetHost, targetPort, 12000)
+async function openTunnelSocket(proxy, targetHost, targetPort, timeoutMs) {
+  if (!proxy) return openTunnelSocketViaScheme(null, 'direct', targetHost, targetPort, timeoutMs, false);
+  const scheme = String(proxy.scheme || 'http').toLowerCase();
+  if (scheme === 'https') {
+    try {
+      return await openTunnelSocketViaScheme(proxy, 'https', targetHost, targetPort, timeoutMs, false);
+    } catch (plainErr) {
+      if (plainErr && /407/.test(plainErr.message || '')) throw plainErr;
+      return await openTunnelSocketViaScheme(proxy, 'https', targetHost, targetPort, timeoutMs, true);
+    }
+  }
+  return openTunnelSocketViaScheme(proxy, scheme, targetHost, targetPort, timeoutMs, false);
+}
+
+function connectClientViaProxy(proxy, targetHost, targetPort, clientSocket, head, stats) {
+  if (stats) {
+    stats.connections++;
+    stats.lastTarget = targetHost + ':' + targetPort;
+  }
+  openTunnelSocket(proxy, targetHost, targetPort, 15000)
     .then(({ socket: upstream, rest }) => {
+      if (stats) stats.lastError = '';
       clientSocket.write('HTTP/1.1 200 Connection Established\\r\\n\\r\\n');
       if (head && head.length) upstream.write(head);
       if (rest && rest.length) clientSocket.write(rest);
+      upstream.on('data', (c) => { if (stats) stats.bytesDown += c.length; });
+      clientSocket.on('data', (c) => { if (stats) stats.bytesUp += c.length; });
       upstream.pipe(clientSocket);
       clientSocket.pipe(upstream);
       upstream.on('error', () => { try { clientSocket.destroy(); } catch {} });
       clientSocket.on('error', () => { try { upstream.destroy(); } catch {} });
     })
     .catch((err) => {
-      const code = /407/.test(err.message) ? '407 Proxy Authentication Required' : '502 Bad Gateway';
+      if (stats) {
+        stats.lastError = (err && err.message) ? err.message.slice(0, 80) : 'Proxy error';
+        stats.lastErrorAt = Date.now();
+      }
+      const code = /407/.test((err && err.message) || '') ? '407 Proxy Authentication Required' : '502 Bad Gateway';
       try { clientSocket.end('HTTP/1.1 ' + code + '\\r\\n\\r\\n'); } catch {}
     });
 }
 
-function forwardPlainHttpViaProxy(proxy, req, res) {
+function forwardPlainHttpViaProxy(proxy, req, res, stats) {
   const targetUrl = req.url || '';
   let parsed;
   try {
@@ -597,6 +672,10 @@ function forwardPlainHttpViaProxy(proxy, req, res) {
     res.writeHead(400);
     res.end('Expected absolute HTTP URL');
     return;
+  }
+  if (stats) {
+    stats.connections++;
+    stats.lastTarget = parsed.host;
   }
   const scheme = String(proxy.scheme || 'http').toLowerCase();
   if (scheme === 'http' || scheme === 'https') {
@@ -608,19 +687,29 @@ function forwardPlainHttpViaProxy(proxy, req, res) {
     const upstreamReq = http.request(
       { host: proxy.host, port: proxy.port, method: req.method, path: targetUrl, headers },
       (upstreamRes) => {
+        if (stats) stats.lastError = '';
         res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+        upstreamRes.on('data', (c) => { if (stats) stats.bytesDown += c.length; });
         upstreamRes.pipe(res);
       }
     );
-    upstreamReq.on('error', () => { try { res.writeHead(502); res.end('Proxy error'); } catch {} });
+    upstreamReq.on('error', (err) => {
+      if (stats) {
+        stats.lastError = (err && err.message) ? err.message.slice(0, 80) : 'Proxy error';
+        stats.lastErrorAt = Date.now();
+      }
+      try { res.writeHead(502); res.end('Proxy error'); } catch {}
+    });
     req.pipe(upstreamReq);
     return;
   }
 
   // SOCKS4 / SOCKS5 plain HTTP forwarding via raw tunnel
   const port = Number(parsed.port) || 80;
-  openTunnelSocket(proxy, parsed.hostname, port, 12000)
-    .then(({ socket: upstream }) => {
+  openTunnelSocket(proxy, parsed.hostname, port, 15000)
+    .then(({ socket: upstream, rest }) => {
+      if (stats) stats.lastError = '';
+      const rawSock = req.socket || res.socket;
       const pathAndQuery = (parsed.pathname || '/') + (parsed.search || '');
       let rawReq = (req.method || 'GET') + ' ' + pathAndQuery + ' HTTP/1.1\\r\\nHost: ' + parsed.host + '\\r\\nConnection: close\\r\\n';
       for (const [k, v] of Object.entries(req.headers)) {
@@ -630,10 +719,22 @@ function forwardPlainHttpViaProxy(proxy, req, res) {
       }
       rawReq += '\\r\\n';
       upstream.write(rawReq);
+      if (rest && rest.length && rawSock) rawSock.write(rest);
+      upstream.on('data', (c) => { if (stats) stats.bytesDown += c.length; });
       req.pipe(upstream);
-      upstream.pipe(res.socket || res);
+      if (rawSock) {
+        upstream.pipe(rawSock);
+        rawSock.on('error', () => { try { upstream.destroy(); } catch {} });
+      }
+      upstream.on('error', () => { try { if (rawSock) rawSock.destroy(); } catch {} });
     })
-    .catch(() => { try { res.writeHead(502); res.end('SOCKS proxy error'); } catch {} });
+    .catch((err) => {
+      if (stats) {
+        stats.lastError = (err && err.message) ? err.message.slice(0, 80) : 'SOCKS error';
+        stats.lastErrorAt = Date.now();
+      }
+      try { res.writeHead(502); res.end('SOCKS proxy error'); } catch {}
+    });
 }
 
 function ensureRelay(idx, proxy) {
@@ -644,20 +745,35 @@ function ensureRelay(idx, proxy) {
       activeRelays.delete(idx);
     }
 
+    const stats = {
+      scheme: String(proxy.scheme || 'http').toUpperCase(),
+      host: proxy.host,
+      portNum: proxy.port,
+      connections: 0,
+      bytesUp: 0,
+      bytesDown: 0,
+      lastTarget: '',
+      lastError: '',
+      lastErrorAt: 0,
+      startedAt: Date.now()
+    };
+
     const server = http.createServer((req, res) => {
-      forwardPlainHttpViaProxy(proxy, req, res);
+      forwardPlainHttpViaProxy(proxy, req, res, stats);
     });
 
     server.on('connect', (req, clientSocket, head) => {
-      const [host, portStr] = (req.url || '').split(':');
-      const port = Number(portStr) || 443;
-      connectClientViaProxy(proxy, host, port, clientSocket, head);
+      const targetStr = String(req.url || '');
+      const lastColon = targetStr.lastIndexOf(':');
+      const host = (lastColon > 0 ? targetStr.slice(0, lastColon) : targetStr).replace(/^\\[|\\]$/g, '');
+      const port = lastColon > 0 ? (Number(targetStr.slice(lastColon + 1)) || 443) : 443;
+      connectClientViaProxy(proxy, host, port, clientSocket, head, stats);
     });
 
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      const info = { server, port: addr.port };
+      const info = { server, port: addr.port, stats };
       activeRelays.set(idx, info);
       resolve(info);
     });
@@ -935,21 +1051,82 @@ function getCookiesFileInfo(profileDir) {
 }
 
 // Inspect non-sensitive Chrome Preferences metadata only (never reads or copies cookie values)
-function detectAccountFromPreferences(profileDir) {
+function extractProfileAccountsFromPrefDir(prefFolderDir, localStateCacheEntry) {
+  const emailMap = new Map();
+  let fullName = '';
+
+  const addEmail = (raw) => {
+    const val = String(raw || '').trim();
+    if (!val) return;
+    const key = val.toLowerCase();
+    if (!emailMap.has(key)) emailMap.set(key, val);
+  };
+
   try {
-    const prefPath = path.join(profileDir, 'Default', 'Preferences');
-    if (!fs.existsSync(prefPath)) return null;
-    const prefs = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
-    if (Array.isArray(prefs.account_info) && prefs.account_info.length > 0) {
-      const acc = prefs.account_info[0];
-      const email = acc.email || acc.full_name || '';
-      if (email) return { email, fullName: acc.full_name || '' };
-    }
-    if (prefs.signin && prefs.signin.signedin_user) {
-      return { email: String(prefs.signin.signedin_user), fullName: '' };
+    const prefPath = path.join(prefFolderDir, 'Preferences');
+    if (fs.existsSync(prefPath)) {
+      const prefs = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+      if (prefs.profile && prefs.profile.name && !fullName) {
+        fullName = String(prefs.profile.name).trim();
+      }
+      if (Array.isArray(prefs.account_info)) {
+        for (const acc of prefs.account_info) {
+          if (!acc) continue;
+          if (!fullName && acc.full_name) fullName = String(acc.full_name).trim();
+          if (acc.email) addEmail(acc.email);
+        }
+      }
+      if (Array.isArray(prefs.last_downloaded_gaia_info)) {
+        for (const acc of prefs.last_downloaded_gaia_info) {
+          if (acc && acc.email) addEmail(acc.email);
+        }
+      }
+      if (prefs.signin) {
+        if (prefs.signin.signedin_user) addEmail(prefs.signin.signedin_user);
+        if (prefs.signin.allowed_username) addEmail(prefs.signin.allowed_username);
+      }
+      if (prefs.google && prefs.google.services) {
+        if (prefs.google.services.username) addEmail(prefs.google.services.username);
+        if (prefs.google.services.last_username) addEmail(prefs.google.services.last_username);
+      }
+      if (prefs.profile && prefs.profile.info_cache && typeof prefs.profile.info_cache === 'object') {
+        for (const val of Object.values(prefs.profile.info_cache)) {
+          if (val && val.user_name) addEmail(val.user_name);
+        }
+      }
+      if (emailMap.size === 0 && fullName && fullName.includes('@')) addEmail(fullName);
     }
   } catch {}
-  return null;
+
+  try {
+    if (localStateCacheEntry) {
+      if (localStateCacheEntry.user_name) addEmail(localStateCacheEntry.user_name);
+      if (localStateCacheEntry.gaia_name && String(localStateCacheEntry.gaia_name).includes('@')) {
+        addEmail(localStateCacheEntry.gaia_name);
+      }
+    }
+  } catch {}
+
+  if (emailMap.size === 0) return null;
+  const accounts = Array.from(emailMap.values());
+  return { email: accounts[0] || '', fullName, accounts, accountCount: accounts.length };
+}
+
+function readLocalStateInfoCache(rootDir) {
+  try {
+    const lsPath = path.join(rootDir, 'Local State');
+    if (!fs.existsSync(lsPath)) return {};
+    const ls = JSON.parse(fs.readFileSync(lsPath, 'utf8'));
+    if (ls && ls.profile && ls.profile.info_cache && typeof ls.profile.info_cache === 'object') {
+      return ls.profile.info_cache;
+    }
+  } catch {}
+  return {};
+}
+
+function detectAccountFromPreferences(profileDir) {
+  const infoCache = readLocalStateInfoCache(profileDir);
+  return extractProfileAccountsFromPrefDir(path.join(profileDir, 'Default'), infoCache.Default || null);
 }
 
 function isProfileSignedIn(idx, state) {
@@ -992,10 +1169,22 @@ function getEligibleProxyIndices(proxies, mode, preferAlive) {
     if (proxyMatchesFilterMode(proxies[i], mode)) matching.push(i);
   }
   if (!preferAlive) return matching;
-  const alive = matching.filter((i) => {
+
+  const nonDead = matching.filter((i) => {
     const loc = proxyCheckCache.get(proxyKey(proxies[i]));
-    return Boolean(loc && loc.ok);
+    return !loc || loc.ok;
   });
+  if (preferAlive === 'non_dead') {
+    return nonDead.length > 0 ? nonDead : matching;
+  }
+
+  const alive = [];
+  const unchecked = [];
+  for (const i of nonDead) {
+    const loc = proxyCheckCache.get(proxyKey(proxies[i]));
+    if (loc && loc.ok) alive.push(i);
+    else unchecked.push(i);
+  }
   if (alive.length > 0) {
     alive.sort((a, b) => {
       const la = proxyCheckCache.get(proxyKey(proxies[a]));
@@ -1005,13 +1194,9 @@ function getEligibleProxyIndices(proxies, mode, preferAlive) {
       if (aYt !== bYt) return aYt - bYt;
       return ((la && la.latencyMs) || 99999) - ((lb && lb.latencyMs) || 99999);
     });
-    return alive;
+    return [...alive, ...unchecked];
   }
-  // Fall back to unchecked ones of the requested type (exclude confirmed dead)
-  return matching.filter((i) => {
-    const loc = proxyCheckCache.get(proxyKey(proxies[i]));
-    return !loc || loc.ok;
-  });
+  return nonDead;
 }
 
 function resolveProxyForProfile(idx, meta, proxies, state) {
@@ -1025,7 +1210,7 @@ function resolveProxyForProfile(idx, meta, proxies, state) {
   }
   if (proxies.length > 0) {
     const filterMode = (state && state.proxyFilterMode) || 'all_rotate';
-    const pool = getEligibleProxyIndices(proxies, filterMode, true);
+    const pool = getEligibleProxyIndices(proxies, filterMode, 'non_dead');
     if (pool.length > 0) {
       const autoIdx = pool[(idx - 1) % pool.length];
       return { proxy: proxies[autoIdx], choice: 'auto', resolvedIndex: autoIdx };
@@ -1086,10 +1271,1444 @@ function migrateLegacyProfiles() {
       }
     }
   } catch {}
-  if (maxIdx > st.profileCount) st.profileCount = Math.min(50, maxIdx);
+  if (maxIdx > st.profileCount) st.profileCount = Math.min(500, maxIdx);
   saveState(st);
   writePerProfileLauncherFiles(st.profileCount);
   return { copied };
+}
+
+function findSystemChromeUserDataDir() {
+  const home = os.homedir();
+  const platform = process.platform;
+  const candidates =
+    platform === 'win32'
+      ? [
+          path.join(process.env['LOCALAPPDATA'] || '', 'Google\\\\Chrome\\\\User Data'),
+          path.join(process.env['LOCALAPPDATA'] || '', 'Microsoft\\\\Edge\\\\User Data'),
+          path.join(process.env['LOCALAPPDATA'] || '', 'BraveSoftware\\\\Brave-Browser\\\\User Data')
+        ]
+      : platform === 'darwin'
+      ? [
+          path.join(home, 'Library', 'Application Support', 'Google', 'Chrome'),
+          path.join(home, 'Library', 'Application Support', 'Microsoft Edge'),
+          path.join(home, 'Library', 'Application Support', 'BraveSoftware', 'Brave-Browser')
+        ]
+      : [
+          path.join(home, '.config', 'google-chrome'),
+          path.join(home, '.config', 'chromium'),
+          path.join(home, '.config', 'google-chrome-beta'),
+          path.join(home, '.config', 'BraveSoftware', 'Brave-Browser'),
+          path.join(home, '.config', 'microsoft-edge')
+        ];
+
+  for (const dir of candidates) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const hasProfile = entries.some(e => e.isDirectory() && (e.name === 'Default' || /^Profile \\d+$/.test(e.name)));
+      if (hasProfile) return dir;
+    } catch {}
+  }
+  return '';
+}
+
+function detectExternalDrives() {
+  const drives = [];
+  const seen = new Set();
+  const addDrive = (dirPath, label, kind) => {
+    if (!dirPath) return;
+    let resolved = dirPath;
+    try { resolved = fs.realpathSync(dirPath); } catch {}
+    const normKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(normKey)) return;
+    try {
+      if (!fs.existsSync(dirPath)) return;
+      const st = fs.statSync(dirPath);
+      if (!st.isDirectory()) return;
+      let nonEmpty = false;
+      try {
+        nonEmpty = fs.readdirSync(dirPath).some(n => n !== '$RECYCLE.BIN' && n !== 'System Volume Information' && !n.startsWith('.'));
+      } catch {}
+      seen.add(normKey);
+      drives.push({ path: dirPath, label: label || path.basename(dirPath) || dirPath, kind: kind || 'usb', nonEmpty });
+    } catch {}
+  };
+
+  const platform = process.platform;
+  if (platform === 'win32') {
+    const letters = 'DEFGHIJKLMNOPQRSTUVWXYZ';
+    for (let i = 0; i < letters.length; i++) {
+      const root = letters[i] + ':\\\\';
+      addDrive(root, letters[i] + ': Drive', 'drive');
+    }
+  } else if (platform === 'darwin') {
+    try {
+      const vols = fs.readdirSync('/Volumes', { withFileTypes: true });
+      for (const ent of vols) {
+        if (ent.name.startsWith('.')) continue;
+        const full = path.join('/Volumes', ent.name);
+        try {
+          const real = fs.realpathSync(full);
+          if (real === '/') continue;
+        } catch {}
+        addDrive(full, ent.name, 'usb');
+      }
+    } catch {}
+  } else {
+    let username = '';
+    try { username = os.userInfo().username || ''; } catch {}
+    const scanMounts = [];
+    if (username) {
+      scanMounts.push(path.join('/media', username));
+      scanMounts.push(path.join('/run/media', username));
+    }
+    scanMounts.push('/media');
+    scanMounts.push('/mnt');
+    for (const parent of scanMounts) {
+      try {
+        if (!fs.existsSync(parent)) continue;
+        const ents = fs.readdirSync(parent, { withFileTypes: true });
+        for (const ent of ents) {
+          if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+          if (parent === '/media' && username && ent.name === username) continue;
+          const full = path.join(parent, ent.name);
+          addDrive(full, ent.name, 'usb');
+        }
+      } catch {}
+    }
+  }
+  return drives;
+}
+
+function openNativeFolderDialog() {
+  return new Promise((resolve) => {
+    const finish = (payload) => resolve(payload);
+    const platform = process.platform;
+    if (platform === 'darwin') {
+      execFile(
+        'osascript',
+        ['-e', 'POSIX path of (choose folder with prompt "Select your USB flash drive or Chrome backup folder")'],
+        { timeout: 120000 },
+        (err, stdout) => {
+          if (!err && stdout && stdout.trim()) {
+            finish({ ok: true, path: stdout.trim().replace(/\\/+$/, '') || '/' });
+          } else if (err && (err.code === 1 || /User canceled|-128/i.test(String(err.message || '')))) {
+            finish({ ok: true, cancelled: true, path: '' });
+          } else {
+            finish({ ok: false, fallback: true, error: 'Could not open macOS folder picker — click a drive button or paste the path.' });
+          }
+        }
+      );
+      return;
+    }
+
+    if (platform === 'win32') {
+      const psScript = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$f = New-Object System.Windows.Forms.FolderBrowserDialog',
+        "$f.Description = 'Select your USB flash drive or Chrome backup folder'",
+        '$f.ShowNewFolderButton = $false',
+        "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }"
+      ].join('; ');
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-STA', '-Command', psScript],
+        { timeout: 120000 },
+        (err, stdout) => {
+          if (!err && stdout && stdout.trim()) {
+            finish({ ok: true, path: stdout.trim() });
+          } else if (!err) {
+            finish({ ok: true, cancelled: true, path: '' });
+          } else {
+            finish({ ok: false, fallback: true, error: 'Could not open Windows folder picker — click a drive button or paste the path (e.g. E:\\\\).' });
+          }
+        }
+      );
+      return;
+    }
+
+    execFile(
+      'zenity',
+      ['--file-selection', '--directory', '--title=Select Flash Drive or Chrome Backup Folder'],
+      { timeout: 120000 },
+      (err, stdout) => {
+        if (!err && stdout && stdout.trim()) {
+          finish({ ok: true, path: stdout.trim() });
+          return;
+        }
+        if (err && err.code === 1) {
+          finish({ ok: true, cancelled: true, path: '' });
+          return;
+        }
+        execFile(
+          'kdialog',
+          ['--getexistingdirectory', os.homedir(), '--title', 'Select Flash Drive or Chrome Backup Folder'],
+          { timeout: 120000 },
+          (err2, stdout2) => {
+            if (!err2 && stdout2 && stdout2.trim()) {
+              finish({ ok: true, path: stdout2.trim() });
+            } else if (err2 && err2.code === 1) {
+              finish({ ok: true, cancelled: true, path: '' });
+            } else {
+              finish({ ok: false, fallback: true, error: 'Desktop folder dialog unavailable — click a detected drive button above or paste the folder path.' });
+            }
+          }
+        );
+      }
+    );
+  });
+}
+
+function resolveRequestedSourceDir(rawSourcePath) {
+  const cleaned = String(rawSourcePath || '').trim().replace(/^["']+|["']+$/g, '');
+  if (!cleaned) return '';
+  return path.resolve(cleaned);
+}
+
+const DISCOVER_SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '$RECYCLE.BIN',
+  'System Volume Information',
+  'lost+found',
+  'Extensions',
+  'Extension State',
+  'Extension Rules',
+  'Local Extension Settings',
+  'Sync Extension Settings',
+  'Managed Extension Settings',
+  'IndexedDB',
+  'Service Worker',
+  'File System',
+  'launchers',
+  'chrome',
+  '__MACOSX'
+]);
+
+function isChromeProfileLeafDir(dirPath) {
+  return (
+    fs.existsSync(path.join(dirPath, 'Preferences')) ||
+    fs.existsSync(path.join(dirPath, 'Secure Preferences')) ||
+    fs.existsSync(path.join(dirPath, 'Network', 'Cookies')) ||
+    fs.existsSync(path.join(dirPath, 'Cookies'))
+  );
+}
+
+function discoverProfileDirsInSource(rootDir, isSystemDefault) {
+  if (isSystemDefault) {
+    let entries = [];
+    try {
+      entries = fs
+        .readdirSync(rootDir, { withFileTypes: true })
+        .filter(e => e.isDirectory() && (e.name === 'Default' || /^Profile \\d+$/.test(e.name)))
+        .map(e => ({
+          dirName: e.name,
+          relPath: e.name,
+          sourceKey: e.name,
+          pDir: path.join(rootDir, e.name),
+          localStateDir: rootDir,
+          infoCacheKey: e.name
+        }));
+    } catch {}
+    entries.sort((a, b) => {
+      if (a.dirName === 'Default') return -1;
+      if (b.dirName === 'Default') return 1;
+      const na = Number(a.dirName.replace('Profile ', '')) || 0;
+      const nb = Number(b.dirName.replace('Profile ', '')) || 0;
+      return na - nb;
+    });
+    return entries;
+  }
+
+  const results = [];
+  const seenDirs = new Set();
+
+  const walk = (curDir, depth) => {
+    if (results.length >= 500) return;
+    let real = curDir;
+    try { real = fs.realpathSync(curDir); } catch {}
+    if (seenDirs.has(real)) return;
+    seenDirs.add(real);
+
+    if (isChromeProfileLeafDir(curDir)) {
+      const posixRel = path.relative(rootDir, curDir).split(path.sep).join('/') || '.';
+      const base = path.basename(curDir);
+      const parentDir = path.dirname(curDir);
+      const parentBase = path.basename(parentDir);
+      // Portable profile_N/Default wrapper -> label nicely with profile_N while still reading inside Default
+      const isPortableWrapper = base === 'Default' && /^profile_\\d+$/i.test(parentBase);
+      const labelDirName = posixRel === '.'
+        ? (path.basename(rootDir) || 'SelectedFolder')
+        : (isPortableWrapper ? parentBase : base);
+      results.push({
+        dirName: labelDirName,
+        relPath: posixRel,
+        sourceKey: posixRel,
+        pDir: curDir,
+        localStateDir: fs.existsSync(path.join(parentDir, 'Local State')) ? parentDir : rootDir,
+        infoCacheKey: base
+      });
+      return;
+    }
+
+    if (depth >= 4) return;
+    let ents = [];
+    try { ents = fs.readdirSync(curDir, { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+      if (ent.name.startsWith('.') || SKIP_COPY_NAMES.has(ent.name) || DISCOVER_SKIP_DIRS.has(ent.name)) continue;
+      walk(path.join(curDir, ent.name), depth + 1);
+      if (results.length >= 500) break;
+    }
+  };
+
+  walk(rootDir, 0);
+
+  results.sort((a, b) => {
+    if (a.dirName === 'Default' && b.dirName !== 'Default') return -1;
+    if (b.dirName === 'Default' && a.dirName !== 'Default') return 1;
+    const numA = a.dirName.match(/(\\d+)$/);
+    const numB = b.dirName.match(/(\\d+)$/);
+    if (numA && numB && a.dirName.replace(/\\d+$/, '') === b.dirName.replace(/\\d+$/, '')) {
+      return Number(numA[1]) - Number(numB[1]);
+    }
+    return a.relPath.localeCompare(b.relPath);
+  });
+
+  return results;
+}
+
+const SKIP_COPY_NAMES = new Set([
+  'SingletonLock',
+  'SingletonSocket',
+  'SingletonCookie',
+  'lockfile',
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'Media Cache',
+  'CacheStorage',
+  'ScriptCache',
+  'ShaderCache',
+  'GrShaderCache',
+  'Crashpad',
+  'BrowserMetrics'
+]);
+
+const LOGIN_ONLY_ROOT_FILES = new Set([
+  'Preferences',
+  'Secure Preferences',
+  'Cookies',
+  'Cookies-journal',
+  'Login Data',
+  'Login Data-journal',
+  'Login Data For Account',
+  'Login Data For Account-journal',
+  'Web Data',
+  'Web Data-journal',
+  'Account Web Data',
+  'Account Web Data-journal',
+  'Trust Tokens',
+  'Trust Tokens-journal',
+  'First Party Sets',
+  'First Party Sets-journal',
+  'Affiliation Database',
+  'Affiliation Database-journal',
+  'Google Profile.ico',
+  'README'
+]);
+
+const LOGIN_ONLY_SUBDIRS = new Set([
+  'Network',
+  'Local Storage',
+  'Session Storage',
+  'GCM Store',
+  'Sync Data',
+  'Accounts'
+]);
+
+function shouldIncludeForCopyMode(relPosix, isDir, copyMode) {
+  if (copyMode !== 'login_only') return true;
+  if (!relPosix) return true;
+  const parts = relPosix.split('/').filter(Boolean);
+  if (parts.length === 0) return true;
+  const top = parts[0];
+  if (parts.length === 1) {
+    return isDir ? LOGIN_ONLY_SUBDIRS.has(top) : LOGIN_ONLY_ROOT_FILES.has(top);
+  }
+  return LOGIN_ONLY_SUBDIRS.has(top);
+}
+
+function computeCopySize(dirPath, copyMode, baseDir) {
+  const mode = copyMode === 'login_only' ? 'login_only' : 'full';
+  const root = baseDir || dirPath;
+  let totalBytes = 0;
+  let fileCount = 0;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return { totalBytes: 0, fileCount: 0 };
+  }
+  for (const ent of entries) {
+    if (SKIP_COPY_NAMES.has(ent.name) || ent.name.endsWith('.vp_part')) continue;
+    if (ent.isSymbolicLink()) continue;
+    const full = path.join(dirPath, ent.name);
+    const relPosix = path.relative(root, full).split(path.sep).join('/');
+    if (!shouldIncludeForCopyMode(relPosix, ent.isDirectory(), mode)) continue;
+    try {
+      if (ent.isDirectory()) {
+        const sub = computeCopySize(full, mode, root);
+        totalBytes += sub.totalBytes;
+        fileCount += sub.fileCount;
+      } else if (ent.isFile()) {
+        totalBytes += fs.statSync(full).size;
+        fileCount++;
+      }
+    } catch {}
+  }
+  return { totalBytes, fileCount };
+}
+
+function collectExistingImportedAccountsIndex(st) {
+  const ownedSlotsMap = new Map();
+  const hostedSlotsMap = new Map();
+  const importedDirsMap = new Map();
+
+  const addToMap = (map, rawKey, val) => {
+    const key = String(rawKey || '').trim().toLowerCase();
+    if (!key) return;
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key).add(val);
+  };
+
+  const maxScan = Math.max(Number(st.profileCount) || 0, 1);
+  let diskMax = maxScan;
+  try {
+    const dirs = fs.readdirSync(PROFILE_ROOT, { withFileTypes: true });
+    for (const d of dirs) {
+      if (d.isDirectory() && /^profile_\\d+$/.test(d.name)) {
+        const n = Number(d.name.replace('profile_', '')) || 0;
+        if (n > diskMax && n <= 500) diskMax = n;
+      }
+    }
+  } catch {}
+
+  for (let i = 1; i <= diskMax; i++) {
+    const dir = getProfileDir(i);
+    if (!fs.existsSync(dir)) continue;
+    const meta = (st.profiles && st.profiles[String(i)]) || {};
+    const prefInfo = detectAccountFromPreferences(dir);
+
+    if (meta.sourceChromeDir) {
+      addToMap(importedDirsMap, meta.sourceChromeDir, i);
+    }
+    if (meta.splitFrom) {
+      const m = String(meta.splitFrom).match(/^(Default|Profile \\d+)\\b/i);
+      if (m) addToMap(importedDirsMap, m[1], i);
+    }
+
+    if (meta.primaryAccount) {
+      addToMap(ownedSlotsMap, meta.primaryAccount, i);
+    } else if (meta.email) {
+      addToMap(ownedSlotsMap, meta.email, i);
+    } else if (prefInfo && Array.isArray(prefInfo.accounts) && prefInfo.accounts.length > 0) {
+      addToMap(ownedSlotsMap, prefInfo.accounts[0], i);
+    } else if (Array.isArray(meta.accounts) && meta.accounts.length > 0) {
+      addToMap(ownedSlotsMap, meta.accounts[0], i);
+    }
+
+    if (meta.primaryAccount) addToMap(hostedSlotsMap, meta.primaryAccount, i);
+    if (meta.email) addToMap(hostedSlotsMap, meta.email, i);
+    if (Array.isArray(meta.accounts)) {
+      for (const a of meta.accounts) addToMap(hostedSlotsMap, a, i);
+    }
+    if (prefInfo && Array.isArray(prefInfo.accounts)) {
+      for (const a of prefInfo.accounts) addToMap(hostedSlotsMap, a, i);
+    }
+  }
+
+  const mapToObj = (m) => {
+    const out = {};
+    for (const [k, s] of m.entries()) {
+      out[k] = Array.from(s).sort((a, b) => a - b);
+    }
+    return out;
+  };
+
+  return {
+    ownedByEmail: mapToObj(ownedSlotsMap),
+    hostedByEmail: mapToObj(hostedSlotsMap),
+    importedByDir: mapToObj(importedDirsMap)
+  };
+}
+
+function listSystemChromeProfiles(customSourceDir) {
+  const customResolved = resolveRequestedSourceDir(customSourceDir);
+  const isCustom = Boolean(customResolved);
+  const userDataDir = isCustom ? customResolved : findSystemChromeUserDataDir();
+
+  if (!userDataDir) {
+    return {
+      found: false,
+      sourceMode: isCustom ? 'custom' : 'system',
+      sourcePath: '',
+      userDataDir: '',
+      isLocked: false,
+      totalSizeBytes: 0,
+      totalLoginOnlyBytes: 0,
+      multiAccountCount: 0,
+      alreadyExistsCount: 0,
+      partialMissingCount: 0,
+      newProfilesCount: 0,
+      missingSubAccountsCount: 0,
+      profiles: [],
+      pendingJob: getImportJobSnapshot()
+    };
+  }
+
+  if (isCustom) {
+    let dirOk = false;
+    try { dirOk = fs.existsSync(userDataDir) && fs.statSync(userDataDir).isDirectory(); } catch {}
+    if (!dirOk) {
+      return {
+        found: false,
+        sourceMode: 'custom',
+        sourcePath: userDataDir,
+        userDataDir,
+        error: 'Folder or drive not found: ' + userDataDir,
+        isLocked: false,
+        totalSizeBytes: 0,
+        totalLoginOnlyBytes: 0,
+        multiAccountCount: 0,
+        alreadyExistsCount: 0,
+        partialMissingCount: 0,
+        newProfilesCount: 0,
+        missingSubAccountsCount: 0,
+        profiles: [],
+        pendingJob: getImportJobSnapshot()
+      };
+    }
+  }
+
+  const isLocked =
+    fs.existsSync(path.join(userDataDir, 'SingletonLock')) ||
+    fs.existsSync(path.join(userDataDir, 'lockfile'));
+
+  const discovered = discoverProfileDirsInSource(userDataDir, !isCustom);
+  const st = loadState();
+  const existingIndex = collectExistingImportedAccountsIndex(st);
+  const infoCacheMap = new Map();
+  const getInfoCacheFor = (dirPath) => {
+    if (!dirPath) return {};
+    if (!infoCacheMap.has(dirPath)) {
+      infoCacheMap.set(dirPath, readLocalStateInfoCache(dirPath));
+    }
+    return infoCacheMap.get(dirPath) || {};
+  };
+
+  let totalSizeBytes = 0;
+  let totalLoginOnlyBytes = 0;
+  let multiAccountCount = 0;
+  let alreadyExistsCount = 0;
+  let partialMissingCount = 0;
+  let newProfilesCount = 0;
+  let missingSubAccountsCount = 0;
+
+  const profiles = discovered.map((item) => {
+    const { dirName, relPath, sourceKey, pDir, localStateDir, infoCacheKey } = item;
+    const infoCache = getInfoCacheFor(localStateDir);
+    const lsEntry = infoCache[infoCacheKey] || infoCache[dirName] || null;
+    let displayName = dirName;
+    try {
+      const prefPath = path.join(pDir, 'Preferences');
+      if (fs.existsSync(prefPath)) {
+        const prefs = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+        if (prefs.profile && prefs.profile.name) {
+          displayName = String(prefs.profile.name).trim() || dirName;
+        }
+      } else if (lsEntry && lsEntry.name) {
+        displayName = String(lsEntry.name).trim() || dirName;
+      }
+    } catch {}
+
+    const acctInfo = extractProfileAccountsFromPrefDir(pDir, lsEntry);
+    const email = acctInfo ? acctInfo.email : '';
+    const accounts = acctInfo ? acctInfo.accounts : [];
+    const accountCount = accounts.length;
+    if (accountCount > 1) multiAccountCount++;
+
+    const accountDetails = accounts.map((acctEmail) => {
+      const key = String(acctEmail || '').trim().toLowerCase();
+      const existingSlots = existingIndex.ownedByEmail[key] || [];
+      const hostedSlots = existingIndex.hostedByEmail[key] || [];
+      return {
+        email: acctEmail,
+        existingSlots,
+        hostedSlots,
+        isMissing: existingSlots.length === 0
+      };
+    });
+
+    const existingAccounts = accountDetails.filter(a => !a.isMissing);
+    const missingAccounts = accountDetails.filter(a => a.isMissing).map(a => a.email);
+    const importedFolderSlots =
+      existingIndex.importedByDir[sourceKey.toLowerCase()] ||
+      existingIndex.importedByDir[dirName.toLowerCase()] ||
+      [];
+
+    let importStatus = 'new_profile';
+    if (accounts.length > 0 && missingAccounts.length === 0) {
+      importStatus = 'all_imported';
+    } else if (existingAccounts.length > 0 && missingAccounts.length > 0) {
+      importStatus = 'partial_missing';
+    } else if (accounts.length === 0 && importedFolderSlots.length > 0) {
+      importStatus = 'all_imported';
+    }
+
+    if (importStatus === 'all_imported') alreadyExistsCount++;
+    else if (importStatus === 'partial_missing') partialMissingCount++;
+    else newProfilesCount++;
+    missingSubAccountsCount += missingAccounts.length;
+
+    const hasCookies =
+      fs.existsSync(path.join(pDir, 'Network', 'Cookies')) ||
+      fs.existsSync(path.join(pDir, 'Cookies'));
+    const fullSz = computeCopySize(pDir, 'full', pDir);
+    const loginSz = computeCopySize(pDir, 'login_only', pDir);
+    totalSizeBytes += fullSz.totalBytes;
+    totalLoginOnlyBytes += loginSz.totalBytes;
+    return {
+      dirName,
+      relPath,
+      sourceKey,
+      localStateDir,
+      displayName,
+      email,
+      accounts,
+      accountCount,
+      accountDetails,
+      existingAccounts,
+      missingAccounts,
+      importedFolderSlots,
+      importStatus,
+      hasCookies,
+      sizeBytes: fullSz.totalBytes,
+      fileCount: fullSz.fileCount,
+      loginOnlySizeBytes: loginSz.totalBytes,
+      loginOnlyFileCount: loginSz.fileCount
+    };
+  });
+
+  return {
+    found: profiles.length > 0,
+    sourceMode: isCustom ? 'custom' : 'system',
+    sourcePath: userDataDir,
+    userDataDir,
+    isLocked,
+    totalSizeBytes,
+    totalLoginOnlyBytes,
+    multiAccountCount,
+    alreadyExistsCount,
+    partialMissingCount,
+    newProfilesCount,
+    missingSubAccountsCount,
+    profiles,
+    pendingJob: getImportJobSnapshot()
+  };
+}
+
+function collectFilesToCopy(srcDir, dstDir, out, copyMode, baseDir) {
+  const mode = copyMode === 'login_only' ? 'login_only' : 'full';
+  const root = baseDir || srcDir;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (SKIP_COPY_NAMES.has(ent.name) || ent.name.endsWith('.vp_part')) continue;
+    if (ent.isSymbolicLink()) continue;
+    const src = path.join(srcDir, ent.name);
+    const dst = path.join(dstDir, ent.name);
+    const relPosix = path.relative(root, src).split(path.sep).join('/');
+    if (!shouldIncludeForCopyMode(relPosix, ent.isDirectory(), mode)) continue;
+    try {
+      if (ent.isDirectory()) {
+        collectFilesToCopy(src, dst, out, mode, root);
+      } else if (ent.isFile()) {
+        const stat = fs.statSync(src);
+        out.push({ src, dst, size: stat.size });
+      }
+    } catch {}
+  }
+}
+
+function isProfileSlotOccupied(idx, st) {
+  const dir = getProfileDir(idx);
+  const meta = st.profiles[String(idx)] || {};
+  if (meta.email || meta.manualStatus === 'signed_in') return true;
+  if (getCookiesFileInfo(dir).size > 0) return true;
+  if (fs.existsSync(path.join(dir, 'Default', 'Preferences'))) return true;
+  return false;
+}
+
+// Persistent, resumable background Chrome import job state
+let activeImportJob = null;
+let importRunning = false;
+let importCancelRequested = false;
+let importRunStartedAt = 0;
+let importRunCopiedBytes = 0;
+let lastJobSaveAt = 0;
+
+function loadImportJobFromDisk() {
+  try {
+    if (!fs.existsSync(IMPORT_JOB_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(IMPORT_JOB_FILE, 'utf8'));
+    if (!parsed || !Array.isArray(parsed.items) || parsed.items.length === 0) return null;
+    // If previous process died mid-run (e.g. PC switched off), mark safely as paused so user can resume
+    if (parsed.status === 'running' && !importRunning) {
+      parsed.status = 'paused';
+      for (const it of parsed.items) {
+        if (it.status === 'copying') it.status = 'paused';
+      }
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveImportJobToDisk(job, force) {
+  if (!job) return;
+  const now = Date.now();
+  if (!force && now - lastJobSaveAt < 900) return;
+  lastJobSaveAt = now;
+  job.updatedAt = new Date().toISOString();
+  const tmp = IMPORT_JOB_FILE + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(job, null, 2), 'utf8');
+    fs.renameSync(tmp, IMPORT_JOB_FILE);
+  } catch {}
+}
+
+function discardImportJob() {
+  if (importRunning) return { ok: false, error: 'Stop the active copy before dismissing it.' };
+  activeImportJob = null;
+  try { if (fs.existsSync(IMPORT_JOB_FILE)) fs.unlinkSync(IMPORT_JOB_FILE); } catch {}
+  const cachedLoc = proxy ? (proxyCheckCache.get(proxyKey(proxy)) || null) : null;
+  const proxyLabel = proxy
+    ? (String(proxy.scheme || 'http').toUpperCase() + '://' + proxy.host + ':' + proxy.port)
+    : 'Direct (no proxy assigned)';
+  return { ok: true, proxied: Boolean(proxy), relayPort, proxyLabel, location: cachedLoc };
+}
+
+function getImportJobSnapshot() {
+  const job = activeImportJob || loadImportJobFromDisk();
+  if (!job) {
+    return { exists: false, running: false, resumable: false, status: 'idle', items: [], overall: null };
+  }
+  const now = Date.now();
+  const elapsedSec = importRunning && importRunStartedAt ? Math.max(0.25, (now - importRunStartedAt) / 1000) : 0;
+  const speedBps = importRunning && importRunCopiedBytes > 0 ? Math.round(importRunCopiedBytes / elapsedSec) : 0;
+
+  let totalBytes = 0;
+  let copiedBytes = 0;
+  let completedFolders = 0;
+
+  const items = job.items.map((it) => {
+    const t = Math.max(0, Number(it.totalBytes) || 0);
+    const c = Math.min(t || Number(it.copiedBytes) || 0, Math.max(0, Number(it.copiedBytes) || 0));
+    totalBytes += t;
+    copiedBytes += c;
+    if (it.status === 'done') completedFolders++;
+    const pct = t > 0 ? Math.min(100, Math.round((c / t) * 100)) : (it.status === 'done' ? 100 : 0);
+    const remain = Math.max(0, t - c);
+    const etaSec = it.status === 'done' ? 0 : (speedBps > 0 && remain > 0 ? Math.ceil(remain / speedBps) : null);
+    return {
+      dirName: it.dirName,
+      displayName: it.displayName,
+      email: it.email || '',
+      accounts: Array.isArray(it.accounts) ? it.accounts : [],
+      accountCount: Number(it.accountCount) || (Array.isArray(it.accounts) ? it.accounts.length : 0),
+      subTargets: Array.isArray(it.subTargets) ? it.subTargets : [],
+      toIndex: it.toIndex,
+      status: it.status,
+      totalBytes: t,
+      copiedBytes: c,
+      percent: pct,
+      etaSec,
+      fileCount: Number(it.fileCount) || 0,
+      copiedFiles: Number(it.copiedFiles) || 0,
+      skippedFiles: Number(it.skippedFiles) || 0,
+      error: it.error || ''
+    };
+  });
+
+  const overallPct = totalBytes > 0 ? Math.min(100, Math.round((copiedBytes / totalBytes) * 100)) : (job.status === 'done' ? 100 : 0);
+  const overallRemain = Math.max(0, totalBytes - copiedBytes);
+  const overallEta = job.status === 'done' ? 0 : (speedBps > 0 && overallRemain > 0 ? Math.ceil(overallRemain / speedBps) : null);
+  const hasIncomplete = items.some(it => it.status !== 'done');
+
+  return {
+    exists: true,
+    id: job.id,
+    copyMode: job.copyMode === 'full' ? 'full' : 'login_only',
+    splitSubAccounts: Boolean(job.splitSubAccounts),
+    running: importRunning,
+    resumable: !importRunning && hasIncomplete && job.status !== 'done',
+    status: importRunning ? 'running' : job.status,
+    userDataDir: job.userDataDir || '',
+    isLocked: Boolean(job.isLocked),
+    skippedLimit: Number(job.skippedLimit) || 0,
+    error: job.error || '',
+    overall: {
+      totalBytes,
+      copiedBytes,
+      percent: overallPct,
+      speedBytesPerSec: speedBps,
+      etaSec: overallEta,
+      completedFolders,
+      totalFolders: items.length
+    },
+    items
+  };
+}
+
+function cloneProfileLoginDirectorySync(srcRoot, dstRoot) {
+  fs.mkdirSync(dstRoot, { recursive: true });
+  const srcLocalState = path.join(srcRoot, 'Local State');
+  if (fs.existsSync(srcLocalState)) {
+    try { fs.copyFileSync(srcLocalState, path.join(dstRoot, 'Local State')); } catch {}
+  }
+  const srcDef = path.join(srcRoot, 'Default');
+  const dstDef = path.join(dstRoot, 'Default');
+  fs.mkdirSync(dstDef, { recursive: true });
+  const files = [];
+  collectFilesToCopy(srcDef, dstDef, files, 'login_only', srcDef);
+  for (const f of files) {
+    try {
+      fs.mkdirSync(path.dirname(f.dst), { recursive: true });
+      fs.copyFileSync(f.src, f.dst);
+    } catch {}
+  }
+}
+
+function scanExistingProfilesSubAccounts() {
+  const st = loadState();
+  const existingIndex = collectExistingImportedAccountsIndex(st);
+  const profiles = [];
+  let unsplitCount = 0;
+  let totalMissingSubAccounts = 0;
+
+  for (let i = 1; i <= st.profileCount; i++) {
+    const dir = getProfileDir(i);
+    if (!fs.existsSync(dir)) continue;
+    const meta = (st.profiles && st.profiles[String(i)]) || {};
+    const prefInfo = detectAccountFromPreferences(dir);
+
+    const acctMap = new Map();
+    const pushAcct = (v) => {
+      const s = String(v || '').trim();
+      if (s && !acctMap.has(s.toLowerCase())) acctMap.set(s.toLowerCase(), s);
+    };
+    if (meta.primaryAccount) pushAcct(meta.primaryAccount);
+    if (prefInfo && Array.isArray(prefInfo.accounts)) prefInfo.accounts.forEach(pushAcct);
+    if (Array.isArray(meta.accounts)) meta.accounts.forEach(pushAcct);
+    if (prefInfo && prefInfo.email) pushAcct(prefInfo.email);
+    if (meta.email) pushAcct(meta.email);
+
+    const allDetected = Array.from(acctMap.values());
+    if (allDetected.length === 0) continue;
+
+    const slotOwnerEmail = meta.primaryAccount || meta.email || allDetected[0] || '';
+    const accountDetails = allDetected.map((acctEmail) => {
+      const key = acctEmail.toLowerCase();
+      const existingSlots = existingIndex.ownedByEmail[key] || [];
+      return {
+        email: acctEmail,
+        existingSlots,
+        isOwnerOfThisSlot: slotOwnerEmail.toLowerCase() === key,
+        isMissing: existingSlots.length === 0
+      };
+    });
+
+    const missingAccounts = accountDetails.filter(a => a.isMissing).map(a => a.email);
+    if (missingAccounts.length > 0) {
+      unsplitCount++;
+      totalMissingSubAccounts += missingAccounts.length;
+    }
+
+    profiles.push({
+      index: i,
+      displayName: String(meta.customName || '').trim() || ('Profile ' + i),
+      ownerEmail: slotOwnerEmail,
+      isOpen: runningProcs.has(i),
+      allDetected,
+      accountDetails,
+      missingAccounts,
+      alreadySeparatedCount: accountDetails.length - missingAccounts.length,
+      needsSeparation: missingAccounts.length > 0
+    });
+  }
+
+  return {
+    scannedProfiles: profiles.length,
+    unsplitCount,
+    totalMissingSubAccounts,
+    profiles: profiles.filter(p => p.allDetected.length > 1 || p.needsSeparation)
+  };
+}
+
+function splitMissingSubAccountsInProfiles(requestedIndices) {
+  const st = loadState();
+  const scan = scanExistingProfilesSubAccounts();
+  const allowedSet = Array.isArray(requestedIndices) && requestedIndices.length > 0
+    ? new Set(requestedIndices.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 1))
+    : null;
+
+  const targets = scan.profiles.filter(p => p.needsSeparation && (!allowedSet || allowedSet.has(p.index)));
+  if (targets.length === 0) {
+    return { ok: false, statusCode: 400, error: 'All detected sub-accounts already have their own separate profile slots.' };
+  }
+
+  const createdSlots = [];
+  const skippedOpen = [];
+  const assignedLower = new Set(Object.keys(collectExistingImportedAccountsIndex(st).ownedByEmail));
+
+  for (const prof of targets) {
+    if (runningProcs.has(prof.index)) {
+      skippedOpen.push(prof.index);
+      continue;
+    }
+    const dir = getProfileDir(prof.index);
+    const prevMeta = st.profiles[String(prof.index)] || {};
+    const baseLabel = String(prevMeta.customName || '').trim() || ('Profile ' + prof.index);
+    const ownerEmail = prof.ownerEmail || prof.allDetected[0];
+
+    if (!prevMeta.primaryAccount && ownerEmail) {
+      st.profiles[String(prof.index)] = {
+        ...prevMeta,
+        customName: baseLabel.includes('·') ? baseLabel : (baseLabel + ' · ' + ownerEmail.split('@')[0]),
+        email: ownerEmail,
+        primaryAccount: ownerEmail,
+        authuserIndex: Number(prevMeta.authuserIndex) || 0,
+        accounts: [ownerEmail],
+        splitFrom: prevMeta.splitFrom || ('Profile ' + prof.index + ' (Main)'),
+        manualStatus: 'signed_in',
+        needsConfirmAfterClose: false
+      };
+      assignedLower.add(ownerEmail.toLowerCase());
+    }
+
+    const nowIso = new Date().toISOString();
+    for (const subEmail of prof.missingAccounts) {
+      const subKey = subEmail.toLowerCase();
+      if (assignedLower.has(subKey)) continue;
+
+      let freeSlot = 0;
+      for (let cursor = 1; cursor <= 500; cursor++) {
+        if (!isProfileSlotOccupied(cursor, st)) {
+          freeSlot = cursor;
+          break;
+        }
+      }
+      if (!freeSlot) break;
+
+      const authIdx = Math.max(1, prof.allDetected.findIndex(e => e.toLowerCase() === subKey));
+      cloneProfileLoginDirectorySync(dir, getProfileDir(freeSlot));
+      st.profiles[String(freeSlot)] = {
+        customName: baseLabel.split(' · ')[0] + ' · ' + subEmail.split('@')[0],
+        group: prevMeta.group || '',
+        presetUrl: prevMeta.presetUrl || '',
+        viewModeChoice: prevMeta.viewModeChoice || 'default',
+        sourceChromeDir: prevMeta.sourceChromeDir || '',
+        note: 'Separated missing sub-account #' + (authIdx + 1) + ' from Profile ' + prof.index + ' (' + subEmail + ')',
+        email: subEmail,
+        primaryAccount: subEmail,
+        authuserIndex: authIdx,
+        accounts: [subEmail],
+        splitFrom: baseLabel + ' (Profile ' + prof.index + ')',
+        manualStatus: 'signed_in',
+        needsConfirmAfterClose: false,
+        lastClosedAt: nowIso
+      };
+      if (freeSlot > st.profileCount) st.profileCount = freeSlot;
+      assignedLower.add(subKey);
+      createdSlots.push({ sourceIndex: prof.index, slot: freeSlot, email: subEmail });
+    }
+  }
+
+  saveState(st);
+  writePerProfileLauncherFiles(st.profileCount);
+  return { ok: true, createdCount: createdSlots.length, createdSlots, skippedOpen };
+}
+
+function splitProfileAccounts(sourceIdx) {
+  if (runningProcs.has(sourceIdx)) {
+    return { ok: false, statusCode: 409, error: 'Close Profile ' + sourceIdx + ' first before splitting its sub-accounts.' };
+  }
+  const st = loadState();
+  const dir = getProfileDir(sourceIdx);
+  if (!fs.existsSync(dir)) {
+    return { ok: false, statusCode: 404, error: 'Profile ' + sourceIdx + ' folder does not exist.' };
+  }
+  const prevMeta = st.profiles[String(sourceIdx)] || {};
+  const existingIndex = collectExistingImportedAccountsIndex(st);
+  const prefAccount = detectAccountFromPreferences(dir);
+  const acctMap = new Map();
+  const pushAcct = (v) => {
+    const s = String(v || '').trim();
+    if (s && !acctMap.has(s.toLowerCase())) acctMap.set(s.toLowerCase(), s);
+  };
+  if (prevMeta.primaryAccount) pushAcct(prevMeta.primaryAccount);
+  if (prefAccount && Array.isArray(prefAccount.accounts)) prefAccount.accounts.forEach(pushAcct);
+  if (Array.isArray(prevMeta.accounts)) prevMeta.accounts.forEach(pushAcct);
+  if (prefAccount && prefAccount.email) pushAcct(prefAccount.email);
+  if (prevMeta.email) pushAcct(prevMeta.email);
+  const accounts = Array.from(acctMap.values());
+
+  if (accounts.length < 2) {
+    return { ok: false, statusCode: 400, error: 'Profile ' + sourceIdx + ' only has ' + accounts.length + ' detected Google account(s).' };
+  }
+
+  const mainEmail = prevMeta.primaryAccount || accounts[0];
+  const missingSubs = accounts.filter((a) => {
+    const key = a.toLowerCase();
+    if (key === mainEmail.toLowerCase()) return false;
+    const owned = existingIndex.ownedByEmail[key] || [];
+    return owned.length === 0;
+  });
+
+  if (missingSubs.length === 0) {
+    return { ok: false, statusCode: 400, error: 'All nested sub-accounts in Profile ' + sourceIdx + ' already exist in their own slots.' };
+  }
+
+  const freeSlots = [];
+  let cursor = 1;
+  while (freeSlots.length < missingSubs.length && cursor <= 500) {
+    if (cursor !== sourceIdx && !isProfileSlotOccupied(cursor, st)) {
+      freeSlots.push(cursor);
+    }
+    cursor++;
+  }
+  if (freeSlots.length < missingSubs.length) {
+    return { ok: false, statusCode: 400, error: 'Not enough free slots (max 500) to split all ' + missingSubs.length + ' missing sub-account(s).' };
+  }
+
+  const baseLabel = String(prevMeta.customName || '').trim() || ('Profile ' + sourceIdx);
+  if (!prevMeta.primaryAccount) {
+    st.profiles[String(sourceIdx)] = {
+      ...prevMeta,
+      customName: baseLabel + ' · ' + mainEmail.split('@')[0],
+      email: mainEmail,
+      primaryAccount: mainEmail,
+      authuserIndex: 0,
+      accounts: [mainEmail],
+      splitFrom: 'Profile ' + sourceIdx + ' (Main)',
+      manualStatus: 'signed_in',
+      needsConfirmAfterClose: false
+    };
+  }
+
+  const createdSlots = [];
+  const nowIso = new Date().toISOString();
+  for (let k = 0; k < missingSubs.length; k++) {
+    const subEmail = missingSubs[k];
+    const authIdx = Math.max(1, accounts.findIndex(e => e.toLowerCase() === subEmail.toLowerCase()));
+    const slot = freeSlots[k];
+    cloneProfileLoginDirectorySync(dir, getProfileDir(slot));
+    st.profiles[String(slot)] = {
+      customName: baseLabel.split(' · ')[0] + ' · ' + subEmail.split('@')[0],
+      group: prevMeta.group || '',
+      presetUrl: prevMeta.presetUrl || '',
+      viewModeChoice: prevMeta.viewModeChoice || 'default',
+      sourceChromeDir: prevMeta.sourceChromeDir || '',
+      note: 'Split missing sub-account #' + (authIdx + 1) + ' from ' + baseLabel + ' (' + subEmail + ')',
+      email: subEmail,
+      primaryAccount: subEmail,
+      authuserIndex: authIdx,
+      accounts: [subEmail],
+      splitFrom: baseLabel + ' (Profile ' + sourceIdx + ')',
+      manualStatus: 'signed_in',
+      needsConfirmAfterClose: false,
+      lastClosedAt: nowIso
+    };
+    if (slot > st.profileCount) st.profileCount = slot;
+    createdSlots.push({ slot, email: subEmail });
+  }
+
+  saveState(st);
+  writePerProfileLauncherFiles(st.profileCount);
+  return { ok: true, sourceIndex: sourceIdx, totalAccounts: accounts.length, createdSlots };
+}
+
+function copyFileStreamAtomic(src, dst, expectedSize, onChunk, shouldCancel) {
+  return new Promise((resolve, reject) => {
+    try {
+      if (fs.existsSync(dst)) {
+        const st = fs.statSync(dst);
+        if (st.size === expectedSize) {
+          resolve({ skippedExisting: true, bytes: expectedSize });
+          return;
+        }
+      }
+    } catch {}
+
+    const tmp = dst + '.vp_part';
+    try { fs.mkdirSync(path.dirname(dst), { recursive: true }); } catch {}
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+
+    const rs = fs.createReadStream(src);
+    const ws = fs.createWriteStream(tmp);
+    let settled = false;
+    let written = 0;
+
+    const cleanupFail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { rs.destroy(); } catch {}
+      try { ws.destroy(); } catch {}
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+      reject(err);
+    };
+
+    rs.on('data', (chunk) => {
+      if (shouldCancel()) {
+        cleanupFail(new Error('CANCELLED'));
+        return;
+      }
+      written += chunk.length;
+      if (onChunk) onChunk(chunk.length);
+    });
+
+    rs.on('error', cleanupFail);
+    ws.on('error', cleanupFail);
+
+    ws.on('finish', () => {
+      if (settled) return;
+      try {
+        fs.renameSync(tmp, dst);
+        settled = true;
+        resolve({ skippedExisting: false, bytes: written });
+      } catch (e) {
+        cleanupFail(e);
+      }
+    });
+
+    rs.pipe(ws);
+  });
+}
+
+async function runImportJobAsync(job) {
+  importRunning = true;
+  importCancelRequested = false;
+  importRunStartedAt = Date.now();
+  importRunCopiedBytes = 0;
+  activeImportJob = job;
+  job.status = 'running';
+  job.error = '';
+  saveImportJobToDisk(job, true);
+
+  const rootLocalStateSrc = path.join(job.userDataDir, 'Local State');
+
+  try {
+    for (const item of job.items) {
+      if (importCancelRequested) {
+        job.status = 'paused';
+        saveImportJobToDisk(job, true);
+        return;
+      }
+      if (item.status === 'done') continue;
+
+      item.status = 'copying';
+      item.error = '';
+      item.copiedBytes = 0;
+      item.copiedFiles = 0;
+      item.skippedFiles = 0;
+      item.startedAt = item.startedAt || new Date().toISOString();
+      saveImportJobToDisk(job, true);
+
+      const relSub = item.relPath ? String(item.relPath) : item.dirName;
+      const srcProfileDir = relSub === '.'
+        ? job.userDataDir
+        : path.resolve(job.userDataDir, relSub);
+      const dstRoot = getProfileDir(item.toIndex);
+      const dstDefault = path.join(dstRoot, 'Default');
+      fs.mkdirSync(dstDefault, { recursive: true });
+
+      const jobCopyMode = job.copyMode === 'full' ? 'full' : 'login_only';
+      const files = [];
+      collectFilesToCopy(srcProfileDir, dstDefault, files, jobCopyMode, srcProfileDir);
+      item.fileCount = files.length;
+      item.totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+
+      for (const f of files) {
+        if (importCancelRequested) {
+          item.status = 'paused';
+          job.status = 'paused';
+          saveImportJobToDisk(job, true);
+          return;
+        }
+        try {
+          const r = await copyFileStreamAtomic(
+            f.src,
+            f.dst,
+            f.size,
+            (n) => {
+              item.copiedBytes += n;
+              importRunCopiedBytes += n;
+              saveImportJobToDisk(job, false);
+            },
+            () => importCancelRequested
+          );
+          if (r.skippedExisting) {
+            item.copiedBytes += r.bytes;
+          }
+          item.copiedFiles++;
+        } catch (err) {
+          if (err && err.message === 'CANCELLED') {
+            item.status = 'paused';
+            job.status = 'paused';
+            saveImportJobToDisk(job, true);
+            return;
+          }
+          item.skippedFiles++;
+        }
+        saveImportJobToDisk(job, false);
+      }
+
+      const itemLocalStateDir = item.localStateDir || path.dirname(srcProfileDir);
+      const candidateLs = [
+        path.join(itemLocalStateDir, 'Local State'),
+        path.join(path.dirname(srcProfileDir), 'Local State'),
+        rootLocalStateSrc
+      ].find(p => p && fs.existsSync(p));
+      if (candidateLs) {
+        try { fs.copyFileSync(candidateLs, path.join(dstRoot, 'Local State')); } catch {}
+      }
+
+      const st = loadState();
+      const prevMeta = st.profiles[String(item.toIndex)] || {};
+      const cookieInfo = getCookiesFileInfo(dstRoot);
+      const baseDisplayName = item.displayName && item.displayName !== item.dirName ? item.displayName : ('Chrome ' + item.dirName);
+      const subTargets = Array.isArray(item.subTargets) ? item.subTargets : [];
+      const primaryTarget = item.primaryTarget || null;
+      const shouldSplit = Boolean(job.splitSubAccounts && (primaryTarget || subTargets.length > 0));
+      const primaryAcct = primaryTarget ? primaryTarget.email : (shouldSplit && Array.isArray(item.accounts) && item.accounts.length > 0 ? item.accounts[0] : '');
+      const primaryAuthIdx = primaryTarget ? (Number(primaryTarget.authuserIndex) || 0) : 0;
+      const srcOriginLabel = job.sourceMode === 'custom' ? 'Flash/Folder' : 'System Chrome';
+
+      const nextMeta = {
+        ...prevMeta,
+        sourceChromeDir: item.sourceKey || item.dirName,
+        customName: prevMeta.customName || (shouldSplit && primaryAcct ? (baseDisplayName + ' · ' + primaryAcct.split('@')[0]) : baseDisplayName),
+        note: prevMeta.note || ('Copied safely from ' + srcOriginLabel + ' (' + (item.relPath || item.dirName) + ' · ' + (jobCopyMode === 'login_only' ? 'Login-Only' : 'Full') + ')')
+      };
+      if (shouldSplit && primaryAcct) {
+        nextMeta.email = primaryAcct;
+        nextMeta.primaryAccount = primaryAcct;
+        nextMeta.authuserIndex = primaryAuthIdx;
+        nextMeta.accounts = [primaryAcct];
+        nextMeta.splitFrom = item.dirName + (primaryAuthIdx === 0 ? ' (Main)' : ' (Missing Sub #' + (primaryAuthIdx + 1) + ')');
+      } else {
+        if (item.email) nextMeta.email = item.email;
+        if (Array.isArray(item.accounts) && item.accounts.length > 0) nextMeta.accounts = item.accounts;
+      }
+      if (item.hasCookies && cookieInfo.size >= 28672) {
+        nextMeta.lastClosedAt = new Date().toISOString();
+      }
+      st.profiles[String(item.toIndex)] = nextMeta;
+      if (item.toIndex > st.profileCount) st.profileCount = item.toIndex;
+
+      if (shouldSplit) {
+        const nowIso = new Date().toISOString();
+        for (const sub of subTargets) {
+          if (!sub || !sub.toIndex || !sub.email) continue;
+          cloneProfileLoginDirectorySync(dstRoot, getProfileDir(sub.toIndex));
+          st.profiles[String(sub.toIndex)] = {
+            sourceChromeDir: item.sourceKey || item.dirName,
+            customName: baseDisplayName + ' · ' + sub.email.split('@')[0],
+            note: 'Sub-account #' + ((Number(sub.authuserIndex) || 0) + 1) + ' from ' + item.dirName + ' (' + sub.email + ')',
+            email: sub.email,
+            primaryAccount: sub.email,
+            authuserIndex: Number(sub.authuserIndex) || 0,
+            accounts: [sub.email],
+            splitFrom: item.dirName + ' (Profile ' + item.toIndex + ')',
+            manualStatus: 'signed_in',
+            lastClosedAt: nowIso
+          };
+          if (sub.toIndex > st.profileCount) st.profileCount = sub.toIndex;
+        }
+      }
+
+      saveState(st);
+      writePerProfileLauncherFiles(st.profileCount);
+
+      item.copiedBytes = item.totalBytes;
+      item.status = 'done';
+      item.finishedAt = new Date().toISOString();
+      saveImportJobToDisk(job, true);
+    }
+
+    job.status = 'done';
+    saveImportJobToDisk(job, true);
+  } catch (e) {
+    job.status = 'error';
+    job.error = (e && e.message) ? e.message : 'Copy stopped unexpectedly.';
+    saveImportJobToDisk(job, true);
+  } finally {
+    importRunning = false;
+    importCancelRequested = false;
+  }
+}
+
+function startOrResumeSystemChromeImport(requestedDirNames, resume, copyMode, splitSubAccounts, skipDuplicates, customSourceDir) {
+  if (importRunning) {
+    return { ok: false, statusCode: 409, error: 'A Chrome profile copy is already running.' };
+  }
+
+  if (resume) {
+    const saved = activeImportJob || loadImportJobFromDisk();
+    if (!saved || !saved.items.some(it => it.status !== 'done')) {
+      return { ok: false, statusCode: 400, error: 'No unfinished Chrome copy found to resume.' };
+    }
+    runImportJobAsync(saved);
+    return { ok: true, started: true, resumed: true, job: getImportJobSnapshot() };
+  }
+
+  const normalizedMode = copyMode === 'full' ? 'full' : 'login_only';
+  const wantSplit = Boolean(splitSubAccounts);
+  const avoidDupes = skipDuplicates === undefined ? true : Boolean(skipDuplicates);
+  const info = listSystemChromeProfiles(customSourceDir);
+  if (!info.found) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: info.error || (info.sourceMode === 'custom'
+        ? 'No Chrome or portable profile folders found inside: ' + info.userDataDir
+        : 'No System Chrome profile folder found on this computer.')
+    };
+  }
+
+  const requestedList = Array.isArray(requestedDirNames)
+    ? requestedDirNames
+        .map(x => String(x || '').trim())
+        .filter(x => x && !x.includes('..') && !path.isAbsolute(x))
+    : [];
+  const allowedSet = requestedList.length > 0 ? new Set(requestedList) : null;
+
+  const chosen = allowedSet
+    ? info.profiles.filter(p => allowedSet.has(p.sourceKey) || allowedSet.has(p.dirName))
+    : info.profiles;
+
+  if (chosen.length === 0) {
+    return { ok: false, statusCode: 400, error: 'No Chrome profiles selected to copy.' };
+  }
+
+  const st = loadState();
+  const reserved = new Set();
+  const allocNextFreeSlot = () => {
+    for (let s = 1; s <= 500; s++) {
+      if (!reserved.has(s) && !isProfileSlotOccupied(s, st)) {
+        reserved.add(s);
+        return s;
+      }
+    }
+    return 0;
+  };
+
+  const items = [];
+  let skippedLimit = 0;
+  let skippedDuplicates = 0;
+
+  for (const prof of chosen) {
+    if (avoidDupes && prof.importStatus === 'all_imported') {
+      skippedDuplicates++;
+      continue;
+    }
+
+    const allAccts = Array.isArray(prof.accounts) ? prof.accounts : [];
+    const targetAccts = (avoidDupes && Array.isArray(prof.missingAccounts) && prof.missingAccounts.length > 0)
+      ? prof.missingAccounts
+      : allAccts;
+
+    const primarySlot = allocNextFreeSlot();
+    if (!primarySlot) {
+      skippedLimit++;
+      continue;
+    }
+
+    let primaryTarget = null;
+    const subTargets = [];
+    if (wantSplit && targetAccts.length > 0) {
+      const firstEmail = targetAccts[0];
+      const firstIdx = Math.max(0, allAccts.findIndex(e => e.toLowerCase() === firstEmail.toLowerCase()));
+      primaryTarget = { email: firstEmail, authuserIndex: firstIdx };
+      for (let k = 1; k < targetAccts.length; k++) {
+        const subEmail = targetAccts[k];
+        const subIdx = Math.max(k, allAccts.findIndex(e => e.toLowerCase() === subEmail.toLowerCase()));
+        const subSlot = allocNextFreeSlot();
+        if (!subSlot) {
+          skippedLimit++;
+          break;
+        }
+        subTargets.push({ email: subEmail, authuserIndex: subIdx, toIndex: subSlot });
+      }
+    }
+
+    const bytesForMode = normalizedMode === 'login_only' ? (prof.loginOnlySizeBytes || 0) : (prof.sizeBytes || 0);
+    const filesForMode = normalizedMode === 'login_only' ? (prof.loginOnlyFileCount || 0) : (prof.fileCount || 0);
+    items.push({
+      dirName: prof.dirName,
+      relPath: prof.relPath || prof.dirName,
+      sourceKey: prof.sourceKey || prof.dirName,
+      localStateDir: prof.localStateDir || info.userDataDir,
+      displayName: prof.displayName,
+      email: primaryTarget ? primaryTarget.email : (prof.email || ''),
+      accounts: allAccts,
+      accountCount: Number(prof.accountCount) || 0,
+      primaryTarget,
+      subTargets,
+      hasCookies: Boolean(prof.hasCookies),
+      toIndex: primarySlot,
+      status: 'pending',
+      totalBytes: bytesForMode,
+      copiedBytes: 0,
+      fileCount: filesForMode,
+      copiedFiles: 0,
+      skippedFiles: 0,
+      error: ''
+    });
+  }
+
+  if (items.length === 0) {
+    if (skippedDuplicates > 0) {
+      return { ok: false, statusCode: 400, error: 'All selected profiles are already imported (0 missing accounts found to copy).' };
+    }
+    return { ok: false, statusCode: 400, error: 'All 500 profile slots are already full.' };
+  }
+
+  const job = {
+    id: 'imp_' + Date.now(),
+    sourceMode: info.sourceMode || 'system',
+    copyMode: normalizedMode,
+    splitSubAccounts: wantSplit,
+    skipDuplicates: avoidDupes,
+    skippedDuplicates,
+    userDataDir: info.userDataDir,
+    isLocked: info.isLocked,
+    skippedLimit,
+    status: 'running',
+    error: '',
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    items
+  };
+
+  runImportJobAsync(job);
+  return { ok: true, started: true, resumed: false, skippedDuplicates, job: getImportJobSnapshot() };
 }
 
 const VIEW_MODES = {
@@ -1143,23 +2762,93 @@ function getSafeCachePaths(dir) {
     path.join(dir, 'Default', 'Code Cache'),
     path.join(dir, 'Default', 'GPUCache'),
     path.join(dir, 'Default', 'Media Cache'),
+    path.join(dir, 'Default', 'DawnCache'),
+    path.join(dir, 'Default', 'DawnWebGPUCache'),
     path.join(dir, 'Default', 'Service Worker', 'CacheStorage'),
     path.join(dir, 'Default', 'Service Worker', 'ScriptCache'),
     path.join(dir, 'ShaderCache'),
-    path.join(dir, 'GrShaderCache')
+    path.join(dir, 'GrShaderCache'),
+    path.join(dir, 'Crashpad'),
+    path.join(dir, 'BrowserMetrics'),
+    path.join(dir, 'component_crx_cache')
   ];
 }
 
-// Deletes ONLY temporary cache directories — NEVER touches Cookies, Login Data, Preferences, or Local Storage
+// Extension & unnecessary Chrome bloat — NEVER includes Cookies, Network/, Preferences,
+// Local Storage, Session Storage, Login Data, Web Data, Trust Tokens, GCM Store, or Local State.
+function getHeavyBloatPaths(dir) {
+  return [
+    { key: 'ext', p: path.join(dir, 'Default', 'Extensions') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Extension State') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Extension Rules') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Extension Scripts') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Local Extension Settings') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Sync Extension Settings') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Managed Extension Settings') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Extension Cookies') },
+    { key: 'ext', p: path.join(dir, 'Default', 'Extension Cookies-journal') },
+    { key: 'ext', p: path.join(dir, 'Default', 'DNR Extension Rules') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'File System') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'blob_storage') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Storage') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'WebStorage') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Service Worker') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'History') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'History-journal') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Top Sites') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Top Sites-journal') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Visited Links') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Thumbnails') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Sessions') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Safe Browsing Cookies') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'Safe Browsing Cookies-journal') },
+    { key: 'bloat', p: path.join(dir, 'Default', 'OptimizationGuidePredictionModels') },
+    { key: 'bloat', p: path.join(dir, 'OptimizationGuidePredictionModels') },
+    { key: 'bloat', p: path.join(dir, 'Safe Browsing') },
+    { key: 'bloat', p: path.join(dir, 'WidevineCdm') }
+  ];
+}
+
+// Deletes ONLY temporary cache directories — NEVER touches Cookies, Login Data, Preferences, Local Storage, Session Storage, or IndexedDB
+// Safely deletes cache even while playing (safely skipping any temporarily locked file handle without crashing)
 function clearProfileCacheOnly(idx) {
-  if (runningProcs.has(idx)) return { skipped: true, freedBytes: 0 };
+  const isRunning = runningProcs.has(idx);
   const dir = getProfileDir(idx);
   const safeCacheDirs = getSafeCachePaths(dir);
   let freedBytes = 0;
   for (const target of safeCacheDirs) {
     if (!fs.existsSync(target)) continue;
-    freedBytes += getDirSizeBytes(target);
-    try { fs.rmSync(target, { recursive: true, force: true }); } catch {}
+    try {
+      if (isRunning) {
+        const deleteDirSafe = (p) => {
+          let b = 0;
+          try {
+            const items = fs.readdirSync(p, { withFileTypes: true });
+            for (const it of items) {
+              const full = path.join(p, it.name);
+              try {
+                if (it.isDirectory()) {
+                  b += deleteDirSafe(full);
+                  try { fs.rmdirSync(full); } catch {}
+                } else if (it.isFile()) {
+                  try {
+                    const sz = fs.statSync(full).size;
+                    fs.unlinkSync(full);
+                    b += sz;
+                  } catch {}
+                }
+              } catch {}
+            }
+          } catch {}
+          return b;
+        };
+        freedBytes += deleteDirSafe(target);
+      } else {
+        const sz = getDirSizeBytes(target);
+        freedBytes += sz;
+        try { fs.rmSync(target, { recursive: true, force: true }); } catch {}
+      }
+    } catch {}
   }
   const prev = diskSizeCache.get(idx);
   if (prev) {
@@ -1169,7 +2858,149 @@ function clearProfileCacheOnly(idx) {
       checkedAt: new Date().toISOString()
     });
   }
-  return { skipped: false, freedBytes };
+  return { skipped: false, freedBytes, wasLive: isRunning };
+}
+
+function getPathSizeSafe(targetPath) {
+  try {
+    if (!fs.existsSync(targetPath)) return 0;
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) return 0;
+    if (st.isDirectory()) return getDirSizeBytes(targetPath);
+    if (st.isFile()) return st.size;
+  } catch {}
+  return 0;
+}
+
+function scanProfilesCleanup() {
+  const st = loadState();
+  let totalBytes = 0;
+  let cacheBytes = 0;
+  let extensionBloatBytes = 0;
+  let otherBloatBytes = 0;
+  let indexedDbBytes = 0;
+  const profiles = [];
+
+  for (let i = 1; i <= st.profileCount; i++) {
+    const dir = getProfileDir(i);
+    if (!fs.existsSync(dir)) continue;
+    const meta = st.profiles[String(i)] || {};
+    const displayName = String(meta.customName || '').trim() || ('Profile ' + i);
+    const isOpen = runningProcs.has(i);
+    const tot = getDirSizeBytes(dir);
+
+    let pCache = 0;
+    for (const target of getSafeCachePaths(dir)) {
+      pCache += getPathSizeSafe(target);
+    }
+
+    let pExt = 0;
+    let pOther = 0;
+    const swCache = getPathSizeSafe(path.join(dir, 'Default', 'Service Worker', 'CacheStorage')) +
+      getPathSizeSafe(path.join(dir, 'Default', 'Service Worker', 'ScriptCache'));
+
+    for (const item of getHeavyBloatPaths(dir)) {
+      let sz = getPathSizeSafe(item.p);
+      if (sz <= 0) continue;
+      if (item.p.endsWith(path.join('Default', 'Service Worker'))) {
+        sz = Math.max(0, sz - swCache);
+      }
+      if (item.key === 'ext') pExt += sz;
+      else pOther += sz;
+    }
+
+    const pIdb = getPathSizeSafe(path.join(dir, 'Default', 'IndexedDB'));
+    totalBytes += tot;
+    cacheBytes += pCache;
+    extensionBloatBytes += pExt;
+    otherBloatBytes += pOther;
+    indexedDbBytes += pIdb;
+
+    if (tot > 0) {
+      profiles.push({
+        index: i,
+        displayName,
+        email: meta.primaryAccount || meta.email || '',
+        isOpen,
+        totalBytes: tot,
+        cacheBytes: pCache,
+        extensionBloatBytes: pExt,
+        otherBloatBytes: pOther,
+        indexedDbBytes: pIdb,
+        reclaimSafeBytes: pCache,
+        reclaimBloatBytes: pCache + pExt + pOther
+      });
+    }
+  }
+
+  return {
+    profileCount: st.profileCount,
+    totalBytes,
+    cacheBytes,
+    extensionBloatBytes,
+    otherBloatBytes,
+    indexedDbBytes,
+    reclaimSafeBytes: cacheBytes,
+    reclaimBloatBytes: cacheBytes + extensionBloatBytes + otherBloatBytes,
+    autoCleanCacheOnExit: Boolean(st.autoCleanCacheOnExit),
+    profiles
+  };
+}
+
+function runProfilesCleanup(mode, includeIndexedDb, profileIndices) {
+  const st = loadState();
+  const cleanMode = mode === 'strip_bloat' ? 'strip_bloat' : 'cache_only';
+  const stripIdb = Boolean(includeIndexedDb) && cleanMode === 'strip_bloat';
+  const targetSet = Array.isArray(profileIndices) && profileIndices.length > 0
+    ? new Set(profileIndices.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 1))
+    : null;
+
+  let freedBytes = 0;
+  let cleanedProfiles = 0;
+  let skippedOpen = 0;
+
+  for (let i = 1; i <= st.profileCount; i++) {
+    if (targetSet && !targetSet.has(i)) continue;
+    const dir = getProfileDir(i);
+    if (!fs.existsSync(dir)) continue;
+    if (runningProcs.has(i)) {
+      skippedOpen++;
+      continue;
+    }
+
+    let profFreed = 0;
+    for (const target of getSafeCachePaths(dir)) {
+      const sz = getPathSizeSafe(target);
+      if (sz > 0) {
+        profFreed += sz;
+        try { fs.rmSync(target, { recursive: true, force: true }); } catch {}
+      }
+    }
+
+    if (cleanMode === 'strip_bloat') {
+      for (const item of getHeavyBloatPaths(dir)) {
+        const sz = getPathSizeSafe(item.p);
+        if (sz > 0) {
+          profFreed += sz;
+          try { fs.rmSync(item.p, { recursive: true, force: true }); } catch {}
+        }
+      }
+      if (stripIdb) {
+        const idbDir = path.join(dir, 'Default', 'IndexedDB');
+        const idbSz = getPathSizeSafe(idbDir);
+        if (idbSz > 0) {
+          profFreed += idbSz;
+          try { fs.rmSync(idbDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+
+    freedBytes += profFreed;
+    cleanedProfiles++;
+    computeProfileDiskUsage(i);
+  }
+
+  return { ok: true, mode: cleanMode, includeIndexedDb: stripIdb, freedBytes, cleanedProfiles, skippedOpen };
 }
 
 function computeProfileDiskUsage(idx) {
@@ -1184,45 +3015,175 @@ function computeProfileDiskUsage(idx) {
   return info;
 }
 
-function computeTileGeometry(slotIndex, totalSlots, layout, screenW, screenH, isMobile) {
+function computeTileGeometry(slotIndex, totalSlots, layout, screenW, screenH, isMobile, customOpts) {
   if (!layout || layout === 'off') return null;
-  const topPad = 36;
-  const bottomPad = 48;
-  const usableW = Math.max(640, (Number(screenW) || 1920) - 16);
-  const usableH = Math.max(480, (Number(screenH) || 1080) - topPad - bottomPad);
+  const topPad = 28;
+  const bottomPad = 36;
+  const sidePad = 4;
+  const gap = 3;
+  const usableW = Math.max(640, (Number(screenW) || 1920) - sidePad * 2);
+  const usableH = Math.max(400, (Number(screenH) || 1080) - topPad - bottomPad);
+  const n = Math.max(1, Number(totalSlots) || (isMobile ? 10 : 4));
+
+  const customW = customOpts && Number(customOpts.customW) > 0 ? Math.max(60, Math.min(1200, Math.round(Number(customOpts.customW)))) : 0;
+  const customH = customOpts && Number(customOpts.customH) > 0 ? Math.max(80, Math.min(1400, Math.round(Number(customOpts.customH)))) : 0;
 
   let cols = 2;
   let rows = 2;
-  if (layout === '2x2') { cols = 2; rows = 2; }
-  else if (layout === '3x3') { cols = 3; rows = 3; }
-  else if (layout === '4x4') { cols = 4; rows = 4; }
-  else {
-    const n = Math.max(1, Number(totalSlots) || 4);
-    cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
-    rows = Math.max(1, Math.min(4, Math.ceil(n / cols)));
+  const explicit = String(layout || '').match(/^(\\d+)x(\\d+)$/);
+  if (explicit) {
+    cols = Math.max(1, Math.min(30, Number(explicit[1]) || 2));
+    rows = Math.max(1, Math.min(20, Number(explicit[2]) || 2));
+  } else if (customW > 0) {
+    cols = Math.max(1, Math.min(30, Math.floor((usableW + gap) / (customW + gap))));
+    rows = Math.max(1, customH > 0 ? Math.floor((usableH + gap) / (customH + gap)) : Math.ceil(n / cols));
+  } else if (layout === 'phone_farm_auto' || layout === 'mobile_row' || (layout === 'auto' && isMobile)) {
+    if (n === 1) {
+      cols = 1; rows = 1;
+    } else if (n <= 10) {
+      cols = n; rows = 1;
+    } else {
+      // Pick grid dimensions that fit ALL n mobile windows neatly on 1 screen in portrait phone proportions
+      let bestCols = 10;
+      let bestRows = Math.ceil(n / 10);
+      let bestScore = Infinity;
+      for (let c = 2; c <= 26; c++) {
+        const r = Math.ceil(n / c);
+        if (r > 12) continue;
+        const cw = (usableW - gap * (c - 1)) / c;
+        const ch = (usableH - gap * (r - 1)) / r;
+        const ratio = ch / Math.max(1, cw);
+        const waste = (c * r - n) / Math.max(1, n);
+        const ratioPenalty = Math.abs(ratio - 1.75) + (cw < 65 ? 4 : 0) + (ch < 95 ? 4 : 0);
+        const score = ratioPenalty + waste * 1.4;
+        if (score < bestScore) {
+          bestScore = score;
+          bestCols = c;
+          bestRows = r;
+        }
+      }
+      cols = bestCols;
+      rows = bestRows;
+    }
+  } else {
+    cols = n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : n <= 16 ? 4 : n <= 25 ? 5 : Math.min(12, Math.ceil(Math.sqrt(n * (usableW / usableH))));
+    rows = Math.max(1, Math.ceil(n / cols));
   }
 
   const slot = Math.max(0, Number(slotIndex) || 0) % (cols * rows);
   const col = slot % cols;
   const row = Math.floor(slot / cols);
-  const cellW = Math.max(320, Math.floor(usableW / cols));
-  const cellH = Math.max(240, Math.floor(usableH / rows));
+
+  const cellW = customW > 0
+    ? customW
+    : Math.max(60, Math.floor((usableW - gap * (cols - 1)) / cols));
+  const cellH = customH > 0
+    ? customH
+    : Math.max(85, Math.floor((usableH - gap * (rows - 1)) / rows));
+
+  const finalW = (!explicit && !customW && isMobile && n <= 4) ? Math.min(cellW, 430) : cellW;
+  const finalH = (!explicit && !customH && isMobile && n <= 4) ? Math.min(cellH, 860) : cellH;
 
   return {
-    x: 8 + col * cellW,
-    y: topPad + row * cellH,
-    width: isMobile ? Math.min(cellW, 420) : cellW,
-    height: cellH
+    x: sidePad + col * (finalW + gap),
+    y: topPad + row * (finalH + gap),
+    width: finalW,
+    height: finalH,
+    cols,
+    rows
   };
 }
 
-function closeAllRunningProfiles() {
+function stopRunningProfile(idx) {
+  const info = runningProcs.get(idx);
+  if (!info) return { ok: false, message: 'Profile ' + idx + ' is not currently open.' };
+  try {
+    info.child.kill('SIGTERM');
+  } catch {}
+  runningProcs.delete(idx);
+  closeRelay(idx);
+  return { ok: true, index: idx };
+}
+
+async function closeAllSequential(delayMs = 400) {
+  const openIndices = Array.from(runningProcs.keys());
   let closed = 0;
-  for (const info of runningProcs.values()) {
-    try { info.child.kill('SIGTERM'); closed++; } catch {}
+  for (const idx of openIndices) {
+    stopRunningProfile(idx);
+    closed++;
+    if (delayMs > 0 && closed < openIndices.length) {
+      await new Promise(r => setTimeout(r, delayMs));
+    }
   }
   cancelAutoClose();
-  return closed;
+  return { ok: true, closed, total: openIndices.length };
+}
+
+function closeAllSimultaneously() {
+  const openIndices = Array.from(runningProcs.keys());
+  let closed = 0;
+  for (const idx of openIndices) {
+    stopRunningProfile(idx);
+    closed++;
+  }
+  cancelAutoClose();
+  return { ok: true, closed, total: openIndices.length };
+}
+
+function closeAllRunningProfiles() {
+  return closeAllSimultaneously().closed;
+}
+
+async function controlChromeMedia(idx, action) {
+  const port = 9222 + idx;
+  const jsExpr = action === 'pause'
+    ? "document.querySelectorAll('video, audio').forEach(m => { try { m.pause(); } catch {} }); true;"
+    : "document.querySelectorAll('video, audio').forEach(m => { try { m.play(); } catch {} }); true;";
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok, msg) => {
+      if (done) return;
+      done = true;
+      resolve({ ok, index: idx, action, message: msg });
+    };
+    const t = setTimeout(() => finish(false, 'Debug port timeout'), 1800);
+    const req = http.get('http://127.0.0.1:' + port + '/json', { timeout: 1500 }, (res) => {
+      let data = '';
+      res.on('data', c => { data += c; });
+      res.on('end', () => {
+        try {
+          const targets = JSON.parse(data);
+          const page = Array.isArray(targets) ? targets.find(x => x.type === 'page' && x.webSocketDebuggerUrl) : null;
+          if (!page || !page.webSocketDebuggerUrl) {
+            clearTimeout(t);
+            return finish(false, 'No active page found in Chrome');
+          }
+          if (typeof WebSocket === 'function') {
+            const ws = new WebSocket(page.webSocketDebuggerUrl);
+            ws.onopen = () => {
+              ws.send(JSON.stringify({ id: 101, method: 'Runtime.evaluate', params: { expression: jsExpr } }));
+              setTimeout(() => {
+                try { ws.close(); } catch {}
+                clearTimeout(t);
+                finish(true, 'Media ' + action + ' command executed');
+              }, 120);
+            };
+            ws.onerror = () => { clearTimeout(t); finish(false, 'WebSocket failed'); };
+          } else {
+            clearTimeout(t);
+            finish(false, 'WebSocket not available');
+          }
+        } catch (e) {
+          clearTimeout(t);
+          finish(false, e.message);
+        }
+      });
+    });
+    req.on('error', () => {
+      clearTimeout(t);
+      finish(false, 'Port ' + port + ' not open');
+    });
+  });
 }
 
 function cancelAutoClose() {
@@ -1283,11 +3244,26 @@ function buildProfilesPayload() {
     const isOpen = Boolean(procInfo);
 
     let status = 'not_signed_in';
-    const detectedEmail = (prefAccount && prefAccount.email) || meta.email || '';
+    let accounts = [];
+    if (meta.primaryAccount) {
+      accounts = [String(meta.primaryAccount).trim()];
+    } else {
+      const acctMap = new Map();
+      const pushAcct = (v) => {
+        const s = String(v || '').trim();
+        if (s && !acctMap.has(s.toLowerCase())) acctMap.set(s.toLowerCase(), s);
+      };
+      if (prefAccount && Array.isArray(prefAccount.accounts)) prefAccount.accounts.forEach(pushAcct);
+      if (Array.isArray(meta.accounts)) meta.accounts.forEach(pushAcct);
+      if (prefAccount && prefAccount.email) pushAcct(prefAccount.email);
+      if (meta.email) pushAcct(meta.email);
+      accounts = Array.from(acctMap.values());
+    }
+    const detectedEmail = accounts[0] || '';
 
     if (isOpen) {
       status = 'open';
-    } else if (meta.manualStatus === 'signed_in' || Boolean(prefAccount)) {
+    } else if (meta.manualStatus === 'signed_in' || Boolean(prefAccount) || Boolean(meta.primaryAccount)) {
       status = 'signed_in';
     } else if (meta.manualStatus === 'not_signed_in') {
       status = 'not_signed_in';
@@ -1315,9 +3291,24 @@ function buildProfilesPayload() {
       const g = groupMap.get(group) || { name: group, color: groupColor, count: 0, openCount: 0, signedInCount: 0 };
       g.count++;
       if (isOpen) g.openCount++;
-      if (status === 'signed_in' || Boolean(prefAccount)) g.signedInCount++;
+      if (status === 'signed_in' || Boolean(prefAccount) || Boolean(meta.primaryAccount)) g.signedInCount++;
       groupMap.set(group, g);
     }
+
+    const relayInfo = activeRelays.get(i);
+    const isLeaking = Boolean(
+      isOpen && (
+        (!proxy && proxies.length > 0) ||
+        (assigned.choice === 'direct' && proxies.length > 0) ||
+        (location && location.ok && hostPublicIp && location.ip === hostPublicIp.ip)
+      )
+    );
+    const leakIp = isLeaking
+      ? (location && location.ok ? location.ip : (hostPublicIp ? hostPublicIp.ip : 'Real Host IP'))
+      : '';
+    const leakCountry = isLeaking
+      ? (location && location.ok ? (location.country || location.countryCode || '') : (hostPublicIp ? (hostPublicIp.country || hostPublicIp.countryCode) : 'Local Network'))
+      : '';
 
     list.push({
       index: i,
@@ -1333,7 +3324,19 @@ function buildProfilesPayload() {
       status,
       isOpen,
       isDeadProxy,
+      isLeaking,
+      leakIp,
+      leakCountry,
+      relayStatus: relayInfo && relayInfo.stats
+        ? { active: true, port: relayInfo.port, ...relayInfo.stats }
+        : null,
       email: detectedEmail,
+      accounts,
+      accountCount: accounts.length,
+      multiAccount: accounts.length > 1,
+      isSplitSubAccount: Boolean(meta.splitFrom),
+      splitFrom: meta.splitFrom || '',
+      authuserIndex: Number(meta.authuserIndex) || 0,
       needsConfirm: Boolean(meta.needsConfirmAfterClose && !isOpen && status !== 'signed_in'),
       lastClosedAt: meta.lastClosedAt || null,
       proxyChoice: assigned.choice,
@@ -1415,16 +3418,28 @@ function buildProfilesPayload() {
     browserBin: browser.bin,
     platform: process.platform,
     defaultViewMode: state.defaultViewMode,
+    launchViewOverride: state.launchViewOverride || '',
     proxyFilterMode: state.proxyFilterMode || 'all_rotate',
     rotateOnLaunch: Boolean(state.rotateOnLaunch),
     portableBasicStore: state.portableBasicStore,
     tileLayout: state.tileLayout || 'auto',
+    tileCompactApp: Boolean(state.tileCompactApp),
+    tileCustomW: state.tileCustomW || 0,
+    tileCustomH: state.tileCustomH || 0,
+    mobileScaleFactor: state.mobileScaleFactor || 0,
+    autoCleanCacheOnExit: Boolean(state.autoCleanCacheOnExit),
+    searchEngine: state.searchEngine || 'google',
     screenWidth: state.screenWidth || 1920,
     screenHeight: state.screenHeight || 1080,
     batchSize: state.batchSize || 5,
     batchDelaySec: state.batchDelaySec,
+    staggerDelaySec: state.staggerDelaySec !== undefined ? state.staggerDelaySec : 3,
+    launchJob: getLaunchJobSnapshot(),
     autoCloseEndsAt: autoCloseEndsAt && autoCloseEndsAt > Date.now() ? autoCloseEndsAt : 0,
     activeDeadCount,
+    hostIp: hostPublicIp ? hostPublicIp.ip : '',
+    hostCountry: hostPublicIp ? (hostPublicIp.country || hostPublicIp.countryCode) : '',
+    activeLeaksCount: list.filter(p => p.isOpen && p.isLeaking).length,
     groups,
     savedLinks: state.savedLinks || [],
     snippets: state.snippets || [],
@@ -1464,6 +3479,217 @@ function writePerProfileLauncherFiles(count) {
   }
 }
 
+function resolveTargetUrl(rawInput, searchEngine) {
+  const s = String(rawInput || '').trim();
+  if (!s) return 'https://www.youtube.com';
+  if (/^https?:\\/\\//i.test(s)) return s;
+  if (/^www\\./i.test(s)) return 'https://' + s;
+  if (!/\\s/.test(s) && /^[a-zA-Z0-9_-]{11}$/.test(s)) {
+    return 'https://www.youtube.com/watch?v=' + s;
+  }
+  if (!/\\s/.test(s) && (/^@?[a-zA-Z0-9_.-]{3,30}$/.test(s) || s.startsWith('UC') || s.startsWith('channel/'))) {
+    const handle = s.startsWith('channel/') ? s : (s.startsWith('UC') ? s : (s.startsWith('@') ? s : ('@' + s)));
+    return 'https://www.youtube.com/' + handle;
+  }
+  if (!/\\s/.test(s) && /^[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+(?::\\d+)?(?:\\/.*)?$/.test(s)) {
+    return 'https://' + s;
+  }
+  const q = encodeURIComponent(s);
+  const eng = VALID_SEARCH_ENGINES.includes(searchEngine) ? searchEngine : 'google';
+  if (eng === 'youtube') return 'https://www.youtube.com/results?search_query=' + q;
+  if (eng === 'bing') return 'https://www.bing.com/search?q=' + q;
+  if (eng === 'duckduckgo') return 'https://duckduckgo.com/?q=' + q;
+  return 'https://www.google.com/search?q=' + q;
+}
+
+function getLaunchJobSnapshot() {
+  if (!activeLaunchJob) {
+    return { exists: false, running: false, status: 'idle', total: 0, completed: 0, launched: 0, failed: 0, currentIndex: 0, currentName: '', staggerDelaySec: 3 };
+  }
+  const j = activeLaunchJob;
+  return {
+    exists: true,
+    id: j.id,
+    running: j.status === 'running',
+    status: j.status,
+    total: j.total,
+    completed: j.completed,
+    launched: j.launched,
+    failed: j.failed,
+    currentIndex: j.currentIndex,
+    currentName: j.currentName,
+    staggerDelaySec: j.staggerDelaySec,
+    viewModeOverride: j.viewModeOverride || '',
+    cols: j.cols || 0,
+    rows: j.rows || 0
+  };
+}
+
+async function sleepInterruptible(ms, shouldStop) {
+  const step = 200;
+  let left = Math.max(0, Number(ms) || 0);
+  while (left > 0) {
+    if (shouldStop()) return false;
+    const wait = Math.min(step, left);
+    await new Promise(r => setTimeout(r, wait));
+    left -= wait;
+  }
+  return !shouldStop();
+}
+
+async function runLaunchQueueAsync(targets, opts) {
+  launchCancelRequested = false;
+  const delaySec = Math.max(0, Math.min(30, Number(opts.staggerDelaySec)));
+  const perProfileDelayMs = delaySec * 1000;
+  const state = loadState();
+  const sampleView = opts.viewModeOverride && ['desktop', 'android', 'iphone'].includes(opts.viewModeOverride)
+    ? opts.viewModeOverride
+    : (state.defaultViewMode || 'desktop');
+  const sampleIsMobile = sampleView === 'android' || sampleView === 'iphone';
+  const sampleTile = computeTileGeometry(0, targets.length, opts.tileLayout || state.tileLayout || 'auto', state.screenWidth, state.screenHeight, sampleIsMobile, { customW: state.tileCustomW, customH: state.tileCustomH });
+
+  activeLaunchJob = {
+    id: 'lnch_' + Date.now(),
+    status: 'running',
+    total: targets.length,
+    completed: 0,
+    launched: 0,
+    failed: 0,
+    currentIndex: targets[0] ? targets[0].index : 0,
+    currentName: targets[0] ? targets[0].displayName : '',
+    staggerDelaySec: delaySec,
+    viewModeOverride: opts.viewModeOverride || '',
+    cols: sampleTile ? sampleTile.cols : 0,
+    rows: sampleTile ? sampleTile.rows : 0,
+    startedAt: Date.now()
+  };
+
+  try {
+    for (let i = 0; i < targets.length; i++) {
+      if (launchCancelRequested) {
+        activeLaunchJob.status = 'stopped';
+        return;
+      }
+      const t = targets[i];
+      activeLaunchJob.currentIndex = t.index;
+      activeLaunchJob.currentName = t.displayName || ('Profile ' + t.index);
+      const perTargetUrl = opts.videoUrls && opts.videoUrls.length > 0
+        ? opts.videoUrls[i % opts.videoUrls.length]
+        : opts.videoUrl;
+      const r = await launchChromeProfile(t.index, 'watch', perTargetUrl, {
+        slotIndex: i,
+        totalSlots: targets.length,
+        viewModeOverride: opts.viewModeOverride || '',
+        tileLayoutOverride: opts.tileLayout || ''
+      });
+      activeLaunchJob.completed++;
+      if (r.ok) activeLaunchJob.launched++;
+      else activeLaunchJob.failed++;
+
+      if (i < targets.length - 1) {
+        const waitMs = perProfileDelayMs > 0
+          ? perProfileDelayMs
+          : (((i + 1) % (opts.batchSize || 5) === 0) ? Math.max(700, (opts.batchDelaySec || 2) * 1000) : 450);
+        const cont = await sleepInterruptible(waitMs, () => launchCancelRequested);
+        if (!cont) {
+          activeLaunchJob.status = 'stopped';
+          return;
+        }
+      }
+    }
+    activeLaunchJob.status = 'done';
+  } catch {
+    if (activeLaunchJob) activeLaunchJob.status = 'error';
+  } finally {
+    launchCancelRequested = false;
+  }
+}
+
+function cleanProfileLocksOnly(profileDir) {
+  for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile']) {
+    try { fs.rmSync(path.join(profileDir, name), { force: true }); } catch {}
+  }
+}
+
+async function reclaimStaleProfileSession(profileDir, idx) {
+  const lockPath = path.join(profileDir, 'SingletonLock');
+  let lockTarget = '';
+  try {
+    lockTarget = fs.readlinkSync(lockPath);
+  } catch {
+    cleanProfileLocksOnly(profileDir);
+    return;
+  }
+  const m = String(lockTarget || '').match(/-(\\d+)$/);
+  const pid = m ? Number(m[1]) : 0;
+  if (!pid || pid <= 0) {
+    cleanProfileLocksOnly(profileDir);
+    return;
+  }
+
+  let alive = false;
+  try {
+    process.kill(pid, 0);
+    alive = true;
+  } catch {}
+  if (!alive) {
+    cleanProfileLocksOnly(profileDir);
+    return;
+  }
+
+  // Verify PID genuinely belongs to this exact portable profile_N directory before touching it
+  let matchesThisProfile = false;
+  if (process.platform === 'linux') {
+    try {
+      const cmdline = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').replace(/\\0/g, ' ');
+      if (cmdline.includes(profileDir) || cmdline.includes('profile_' + idx)) {
+        matchesThisProfile = true;
+      }
+    } catch {}
+  } else if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      if (out.includes(profileDir) || out.includes('profile_' + idx)) matchesThisProfile = true;
+    } catch {}
+  }
+
+  if (matchesThisProfile && !runningProcs.has(idx)) {
+    try { process.kill(pid, 'SIGTERM'); } catch {}
+    const waitEnd = Date.now() + 1400;
+    while (Date.now() < waitEnd) {
+      let stillThere = false;
+      try { process.kill(pid, 0); stillThere = true; } catch {}
+      if (!stillThere) break;
+      await new Promise(r => setTimeout(r, 120));
+    }
+    cleanProfileLocksOnly(profileDir);
+  }
+}
+
+async function resolveProxyReadyForLaunch(proxy, resolvedIndex, proxies) {
+  if (!proxy) return null;
+  const cached = proxyCheckCache.get(proxyKey(proxy));
+  if (proxy.autoDetect) {
+    if (cached && cached.ok && cached.detectedScheme) {
+      return { ...proxy, scheme: cached.detectedScheme, autoDetect: false };
+    }
+    const probe = await checkProxyFull(proxy, false);
+    if (probe && probe.ok && probe.detectedScheme) {
+      const fixed = { ...proxy, scheme: probe.detectedScheme, autoDetect: false };
+      if (resolvedIndex >= 0 && proxies && proxies[resolvedIndex]) {
+        proxies[resolvedIndex] = fixed;
+        try { saveProxies(proxies); } catch {}
+      }
+      return fixed;
+    }
+    return proxy;
+  }
+  if (!cached) {
+    try { await checkProxyFull(proxy, false); } catch {}
+  }
+  return proxy;
+}
+
 async function launchChromeProfile(idx, mode, targetUrlOverride, tileHint) {
   if (runningProcs.has(idx)) {
     return { ok: false, error: 'Profile ' + idx + ' is already open. Close its Chrome window first.' };
@@ -1486,58 +3712,108 @@ async function launchChromeProfile(idx, mode, targetUrlOverride, tileHint) {
     }
   }
 
-  const proxy = assigned.proxy;
+  let proxy = assigned.proxy;
+  if (proxy) {
+    proxy = await resolveProxyReadyForLaunch(proxy, assigned.resolvedIndex, proxies);
+  }
   const profileDir = getProfileDir(idx);
   fs.mkdirSync(profileDir, { recursive: true });
+  await reclaimStaleProfileSession(profileDir, idx);
 
   const browser = findBrowserExecutable();
   const args = [
     '--user-data-dir=' + profileDir,
+    '--remote-debugging-port=' + (9222 + idx),
     '--no-first-run',
     '--no-default-browser-check',
-    '--autoplay-policy=no-user-gesture-required'
+    '--autoplay-policy=no-user-gesture-required',
+    '--disable-background-mode'
   ];
 
   if (process.platform === 'linux' && state.portableBasicStore) {
     args.push('--password-store=basic');
   }
 
+  let relayPort = 0;
   if (proxy) {
-    const sch = String(proxy.scheme || 'http').toLowerCase();
-    if (!proxy.autoDetect && !proxy.username && (sch === 'http' || sch === 'https' || sch === 'socks4' || sch === 'socks5')) {
-      args.push('--proxy-server=' + sch + '://' + proxy.host + ':' + proxy.port);
-    } else {
-      const relay = await ensureRelay(idx, proxy);
-      args.push('--proxy-server=http://127.0.0.1:' + relay.port);
-    }
+    const relay = await ensureRelay(idx, proxy);
+    relayPort = relay.port;
+    args.push('--proxy-server=http://127.0.0.1:' + relay.port);
+    args.push('--proxy-bypass-list=127.0.0.1;localhost');
+    args.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+    args.push('--webrtc-ip-handling-policy=disable_non_proxied_udp');
+    args.push('--enforce-webrtc-ip-permission-check');
+    args.push('--disable-quic');
   }
 
   const viewInfo = resolveViewMode(meta, state);
-  const vm = VIEW_MODES[viewInfo.effective] || VIEW_MODES.desktop;
+  const overrideView = tileHint && ['desktop', 'android', 'iphone'].includes(tileHint.viewModeOverride) ? tileHint.viewModeOverride : '';
+  const effectiveView = overrideView || viewInfo.effective;
+  const vm = VIEW_MODES[effectiveView] || VIEW_MODES.desktop;
 
   if (vm.ua) {
     args.push('--user-agent=' + vm.ua);
   }
 
   const slotIndex = tileHint && Number.isFinite(tileHint.slotIndex) ? tileHint.slotIndex : runningProcs.size;
-  const totalSlots = tileHint && Number.isFinite(tileHint.totalSlots) ? tileHint.totalSlots : Math.max(4, runningProcs.size + 1);
-  const tile = computeTileGeometry(slotIndex, totalSlots, state.tileLayout || 'auto', state.screenWidth || 1920, state.screenHeight || 1080, vm.mobileHost);
+  const totalSlots = tileHint && Number.isFinite(tileHint.totalSlots) ? tileHint.totalSlots : Math.max(vm.mobileHost ? 10 : 4, runningProcs.size + 1);
+  const activeLayout = (tileHint && tileHint.tileLayoutOverride && VALID_TILE_LAYOUTS.includes(tileHint.tileLayoutOverride))
+    ? tileHint.tileLayoutOverride
+    : (state.tileLayout || 'auto');
+  const tile = computeTileGeometry(
+    slotIndex,
+    totalSlots,
+    activeLayout,
+    state.screenWidth || 1920,
+    state.screenHeight || 1080,
+    vm.mobileHost,
+    { customW: state.tileCustomW, customH: state.tileCustomH }
+  );
 
-  let openUrl = 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com';
-  if (mode === 'watch') {
-    openUrl = (String(targetUrlOverride || '').trim() || String(meta.presetUrl || '').trim() || String(state.videoUrl || '').trim() || 'https://www.youtube.com');
+  let openUrl = meta.primaryAccount
+    ? ('https://www.youtube.com/?authuser=' + encodeURIComponent(meta.primaryAccount))
+    : 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com';
+  if (mode === 'test_ip') {
+    openUrl = 'https://browserleaks.com/ip';
+  } else if (mode === 'watch') {
+    const rawTarget = String(targetUrlOverride || '').trim() || String(meta.presetUrl || '').trim() || String(state.videoUrl || '').trim();
+    openUrl = resolveTargetUrl(rawTarget, state.searchEngine || 'google');
     if (vm.mobileHost) {
       openUrl = openUrl.replace(/^https?:\\/\\/www\\.youtube\\.com\\b/i, 'https://m.youtube.com');
+    }
+    if (meta.primaryAccount) {
+      try {
+        const parsedOpen = new URL(openUrl);
+        const h = parsedOpen.hostname.toLowerCase();
+        if ((h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtu.be' || h === 'google.com' || h.endsWith('.google.com')) && !parsedOpen.searchParams.has('authuser')) {
+          parsedOpen.searchParams.set('authuser', meta.primaryAccount);
+          openUrl = parsedOpen.toString();
+        }
+      } catch {}
     }
   }
 
   if (tile) {
     args.push('--window-position=' + tile.x + ',' + tile.y);
     args.push('--window-size=' + tile.width + ',' + tile.height);
+    if (vm.mobileHost) {
+      const autoScale = Math.min(1, Math.max(0.22, Math.min(tile.width / 380, tile.height / 660)));
+      const scaleVal = (state.mobileScaleFactor && state.mobileScaleFactor > 0)
+        ? Math.max(0.2, Math.min(1.5, state.mobileScaleFactor))
+        : autoScale;
+      if (scaleVal < 0.98 || (state.mobileScaleFactor && state.mobileScaleFactor > 0)) {
+        args.push('--force-device-scale-factor=' + Number(scaleVal.toFixed(2)));
+      }
+    }
   } else {
     args.push('--window-size=' + (mode === 'watch' ? vm.sizeWatch : vm.sizeSignIn));
   }
-  args.push(openUrl);
+  const useCompactPhoneFrame = Boolean(mode === 'watch' && tile && (state.tileCompactApp || vm.mobileHost || totalSlots >= 6));
+  if (useCompactPhoneFrame) {
+    args.push('--app=' + openUrl);
+  } else {
+    args.push(openUrl);
+  }
 
   const initialCookies = getCookiesFileInfo(profileDir);
   const child = spawn(browser.bin, args, { stdio: 'ignore', detached: false });
@@ -1572,8 +3848,16 @@ async function launchChromeProfile(idx, mode, targetUrlOverride, tileHint) {
       lastClosedAt: new Date().toISOString()
     };
 
-    if (prefAccount && prefAccount.email) {
+    if (prevMeta.primaryAccount) {
+      nextMeta.email = prevMeta.primaryAccount;
+      nextMeta.accounts = [prevMeta.primaryAccount];
+      nextMeta.manualStatus = 'signed_in';
+      nextMeta.needsConfirmAfterClose = false;
+    } else if (prefAccount && prefAccount.email) {
       nextMeta.email = prefAccount.email;
+      if (Array.isArray(prefAccount.accounts) && prefAccount.accounts.length > 0) {
+        nextMeta.accounts = prefAccount.accounts;
+      }
       nextMeta.manualStatus = 'signed_in';
       nextMeta.needsConfirmAfterClose = false;
     } else if (info && info.mode === 'signin') {
@@ -1587,6 +3871,14 @@ async function launchChromeProfile(idx, mode, targetUrlOverride, tileHint) {
 
     freshState.profiles[key] = nextMeta;
     saveState(freshState);
+
+    if (freshState.autoCleanCacheOnExit) {
+      setTimeout(() => {
+        if (!runningProcs.has(idx)) {
+          try { clearProfileCacheOnly(idx); } catch {}
+        }
+      }, 350);
+    }
   });
 
   child.on('error', () => {
@@ -1625,38 +3917,157 @@ function renderDashboardHtml() {
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Vantage Play — Portable Profile Manager</title>
   <style>
-    :root { --bg:#071120; --panel:#0f1d33; --panel2:#081426; --border:#1f3557; --text:#f8fafc; --muted:#94a3b8; --cyan:#22d3ee; --green:#10b981; --amber:#f59e0b; --rose:#f43f5e; --purple:#a78bfa; }
+    :root {
+      --bg:#060d1b;
+      --sidebar:#081326;
+      --panel:#0d1b33;
+      --panel2:#071224;
+      --border:#192e52;
+      --text:#f8fafc;
+      --muted:#94a3b8;
+      --accent:#2563eb;
+      --cyan:#22d3ee;
+      --green:#10b981;
+      --amber:#f59e0b;
+      --rose:#f43f5e;
+      --purple:#a78bfa;
+    }
     * { box-sizing:border-box; }
-    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
-    .wrap { max-width:1280px; margin:0 auto; padding:24px; }
-    .top { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:16px; margin-bottom:16px; }
-    h1 { margin:0; font-size:22px; font-weight:800; letter-spacing:-0.02em; }
-    .sub { font-size:12px; color:var(--muted); margin-top:4px; line-height:1.45; }
+    body {
+      margin:0;
+      font-family:'Plus Jakarta Sans','DM Sans','Segoe UI',system-ui,-apple-system,sans-serif;
+      background:var(--bg);
+      color:var(--text);
+      -webkit-font-smoothing:antialiased;
+    }
+    .app-shell { display:flex; min-height:100vh; width:100%; }
+    .sidebar {
+      width:268px;
+      flex:0 0 268px;
+      background:var(--sidebar);
+      border-right:1px solid var(--border);
+      display:flex;
+      flex-direction:column;
+      padding:18px 14px;
+      gap:14px;
+      position:sticky;
+      top:0;
+      height:100vh;
+      overflow-y:auto;
+      z-index:30;
+    }
+    .brand { display:flex; align-items:center; gap:10px; padding:2px 6px 10px; border-bottom:1px solid #132544; }
+    .brand-mark {
+      width:34px; height:34px; border-radius:10px;
+      background:linear-gradient(135deg,#2563eb,#06b6d4);
+      display:flex; align-items:center; justify-content:center;
+      font-weight:900; font-size:15px; color:#fff; flex-shrink:0;
+    }
+    .brand-title { font-size:15px; font-weight:800; letter-spacing:-0.01em; color:#fff; line-height:1.2; }
+    .brand-sub { font-size:11px; color:var(--muted); margin-top:1px; }
+    .side-group-label {
+      font-size:10px; font-weight:700; text-transform:uppercase;
+      letter-spacing:.06em; color:#64748b; padding:0 8px; margin-bottom:5px;
+    }
+    .nav-list { display:flex; flex-direction:column; gap:4px; }
+    .nav-btn {
+      width:100%;
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
+      background:transparent;
+      color:#cbd5e1;
+      border:1px solid transparent;
+      border-radius:10px;
+      padding:9px 11px;
+      font-size:12.5px;
+      font-weight:700;
+      text-align:left;
+      cursor:pointer;
+      transition:background .15s,border-color .15s,color .15s;
+    }
+    .nav-btn:hover { background:rgba(37,99,235,.12); color:#fff; }
+    .nav-btn.active {
+      background:linear-gradient(90deg,#2563eb,#0284c7);
+      color:#fff;
+      border-color:rgba(96,165,250,.4);
+    }
+    .nav-count {
+      font-size:11px; font-weight:700;
+      font-variant-numeric:tabular-nums;
+      color:#93c5fd;
+    }
+    .nav-btn.active .nav-count { color:#e0f2fe; }
+    .side-box {
+      background:var(--panel2);
+      border:1px solid #152847;
+      border-radius:12px;
+      padding:11px;
+      display:flex;
+      flex-direction:column;
+      gap:8px;
+    }
+    .side-actions { display:flex; flex-direction:column; gap:6px; }
+    .side-actions button { width:100%; text-align:left; padding:8px 10px; font-size:11.5px; }
+    .side-foot {
+      margin-top:auto;
+      padding-top:10px;
+      border-top:1px solid #132544;
+      font-size:10.5px;
+      color:#64748b;
+      line-height:1.45;
+      word-break:break-all;
+    }
+    .main-area { flex:1; min-width:0; display:flex; flex-direction:column; }
+    .wrap { width:100%; max-width:1680px; margin:0 auto; padding:20px 24px 28px; }
+    .topbar {
+      display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px;
+      padding-bottom:14px; margin-bottom:16px; border-bottom:1px solid #132544;
+    }
+    .top-left { display:flex; align-items:center; gap:10px; min-width:0; }
+    .mob-menu-btn { display:none; padding:7px 10px; font-size:12px; background:var(--panel); color:#e2e8f0; border:1px solid var(--border); }
+    h1 { margin:0; font-size:20px; font-weight:800; letter-spacing:-0.02em; }
+    .sub { font-size:12px; color:var(--muted); margin-top:3px; line-height:1.4; }
     .stats { display:flex; gap:10px; flex-wrap:wrap; }
-    .stat { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:10px 14px; min-width:102px; }
+    .stat {
+      background:var(--panel); border:1px solid var(--border); border-radius:12px;
+      padding:8px 14px; min-width:106px;
+    }
     .stat .label { font-size:10px; color:var(--muted); text-transform:uppercase; font-weight:700; letter-spacing:.05em; }
-    .stat .val { font-size:20px; font-weight:800; margin-top:2px; }
-    .banner { background:rgba(34,211,238,.12); border:1px solid rgba(34,211,238,.4); border-radius:14px; padding:12px 16px; margin-bottom:14px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:#cffafe; }
-    .bar { background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:16px; display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:14px; margin-bottom:16px; }
-    .proxy-panel { background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:16px; margin-bottom:20px; }
-    .proxy-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
-    .proxy-title { font-size:14px; font-weight:800; color:var(--cyan); }
-    .proxy-note { font-size:11px; color:var(--muted); margin-top:2px; }
-    label { display:block; font-size:11px; font-weight:700; color:var(--muted); text-transform:uppercase; margin-bottom:6px; letter-spacing:.04em; }
+    .stat .val { font-size:19px; font-weight:800; margin-top:2px; font-variant-numeric:tabular-nums; }
+    .banner {
+      background:rgba(34,211,238,.1); border:1px solid rgba(34,211,238,.35); border-radius:12px;
+      padding:11px 15px; margin-bottom:14px; display:flex; flex-wrap:wrap; align-items:center;
+      justify-content:space-between; gap:10px; font-size:12px; color:#cffafe;
+    }
+    .launch-bar {
+      background:var(--panel); border:1px solid var(--border); border-radius:14px;
+      padding:13px 15px; margin-bottom:14px;
+    }
+    .proxy-panel {
+      background:var(--panel); border:1px solid var(--border); border-radius:14px;
+      padding:16px; margin-bottom:16px;
+    }
+    .proxy-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px; }
+    .proxy-title { font-size:15px; font-weight:800; color:var(--cyan); }
+    .proxy-note { font-size:11.5px; color:var(--muted); margin-top:3px; line-height:1.45; }
+    label { display:block; font-size:10.5px; font-weight:700; color:var(--muted); text-transform:uppercase; margin-bottom:5px; letter-spacing:.04em; }
     .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-    input, select, textarea { background:var(--panel2); border:1px solid var(--border); color:var(--text); border-radius:10px; padding:9px 12px; font-size:13px; outline:none; font-family:inherit; }
+    input, select, textarea {
+      background:var(--panel2); border:1px solid var(--border); color:var(--text);
+      border-radius:10px; padding:8px 11px; font-size:12.5px; outline:none; font-family:inherit;
+    }
     input, select { width:100%; }
-    textarea { width:100%; min-height:76px; resize:vertical; font-family:ui-monospace,monospace; font-size:12px; line-height:1.45; }
+    textarea { width:100%; min-height:76px; resize:vertical; font-family:'JetBrains Mono',ui-monospace,monospace; font-size:12px; line-height:1.45; }
     input:focus, select:focus, textarea:focus { border-color:var(--cyan); }
-    button { border:0; border-radius:10px; padding:9px 13px; font-size:12px; font-weight:700; cursor:pointer; transition:opacity .15s; white-space:nowrap; }
-    button:hover { opacity:.9; }
+    button { border:0; border-radius:10px; padding:8px 13px; font-size:12px; font-weight:700; cursor:pointer; transition:opacity .15s; white-space:nowrap; }
+    button:hover { opacity:.92; }
     button:disabled { opacity:.45; cursor:not-allowed; }
-    .btn-cyan { background:var(--cyan); color:#071120; }
-    .btn-green { background:var(--green); color:#042f2e; }
+    .btn-cyan { background:var(--cyan); color:#061121; }
+    .btn-blue { background:var(--accent); color:#fff; }
+    .btn-green { background:var(--green); color:#03261d; }
     .btn-amber { background:var(--amber); color:#071120; }
-    .btn-dark { background:#1e293b; color:#e2e8f0; border:1px solid #334155; }
-    .btn-rose { background:rgba(244,63,94,.18); color:#fda4af; border:1px solid rgba(244,63,94,.35); }
-    .chk-row { display:flex; align-items:center; gap:6px; font-size:11px; color:#cbd5e1; cursor:pointer; user-select:none; }
+    .btn-dark { background:#162542; color:#e2e8f0; border:1px solid #29416c; }
+    .btn-rose { background:rgba(244,63,94,.16); color:#fda4af; border:1px solid rgba(244,63,94,.35); }
+    .chk-row { display:flex; align-items:center; gap:6px; font-size:11.5px; color:#cbd5e1; cursor:pointer; user-select:none; }
     .chk-row input { width:auto; accent-color:var(--cyan); margin:0; }
     .progress-wrap { margin-top:12px; background:var(--panel2); border:1px solid var(--border); border-radius:12px; padding:10px 12px; display:none; }
     .progress-top { display:flex; justify-content:space-between; align-items:center; font-size:11px; margin-bottom:6px; gap:8px; }
@@ -1673,322 +4084,834 @@ function renderDashboardHtml() {
     .type-chip:hover { border-color:var(--cyan); }
     .type-chip.active { border-color:var(--cyan); background:rgba(34,211,238,.12); color:#f8fafc; }
     .type-chip .tc-top { display:flex; align-items:center; justify-content:space-between; gap:8px; font-weight:800; font-size:11px; }
-    .type-chip .tc-sub { font-size:10px; color:var(--muted); font-family:ui-monospace,monospace; }
+    .type-chip .tc-sub { font-size:10px; color:var(--muted); font-family:'JetBrains Mono',ui-monospace,monospace; }
     .type-chip .tc-ok { color:#6ee7b7; }
     .type-chip .tc-dead { color:#fda4af; }
     .mode-bar { margin-top:12px; background:var(--panel2); border:1px solid var(--border); border-radius:12px; padding:10px 12px; display:flex; flex-wrap:wrap; align-items:center; gap:10px; justify-content:space-between; }
     .ask-bar { margin-top:12px; background:rgba(34,211,238,.09); border:1px solid rgba(34,211,238,.45); border-radius:12px; padding:12px; display:none; }
     .ask-title { font-size:12px; font-weight:800; color:#cffafe; margin-bottom:4px; }
     .ask-sub { font-size:11px; color:#cbd5e1; margin-bottom:10px; line-height:1.45; }
-    .proxy-list { margin-top:12px; max-height:240px; overflow-y:auto; border:1px solid var(--border); border-radius:12px; background:var(--panel2); display:none; }
-    .px-item { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border-bottom:1px solid #132541; font-size:11px; font-family:ui-monospace,monospace; }
+    .proxy-list { margin-top:12px; max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:12px; background:var(--panel2); display:none; }
+    .px-item { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border-bottom:1px solid #132541; font-size:11px; font-family:'JetBrains Mono',ui-monospace,monospace; }
     .px-item:last-child { border-bottom:0; }
-    .px-tag { font-family:system-ui,sans-serif; font-size:10px; font-weight:800; padding:2px 6px; border-radius:6px; background:#1e293b; color:#e2e8f0; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(305px,1fr)); gap:14px; }
-    .card { background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:15px; display:flex; flex-direction:column; gap:10px; }
+    .px-tag { font-family:inherit; font-size:10px; font-weight:800; padding:2px 6px; border-radius:6px; background:#1a2b49; color:#e2e8f0; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:13px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:14px; display:flex; flex-direction:column; gap:10px; }
     .card.signed_in { border-color:rgba(16,185,129,.45); }
     .card.open { border-color:rgba(34,211,238,.6); }
     .card.confirm { border-color:rgba(245,158,11,.6); }
+    .card.selected { border-color:var(--cyan); box-shadow:0 0 0 1px rgba(34,211,238,.45); }
+    .card.leak {
+      border-color: #10b981;
+      box-shadow: 0 0 16px rgba(16,185,129,.4), inset 0 0 10px rgba(16,185,129,.2);
+      animation: pulseLeakCard 1.4s infinite ease-in-out;
+    }
+    @keyframes pulseLeakCard {
+      0%, 100% { border-color: #10b981; box-shadow: 0 0 12px rgba(16,185,129,.4); }
+      50% { border-color: #ef4444; box-shadow: 0 0 20px rgba(239,68,68,.6); }
+    }
+    @keyframes blinkLeakGreen {
+      0%, 100% {
+        background-color: #10b981;
+        color: #ffffff;
+        box-shadow: 0 0 12px #10b981, inset 0 0 6px #34d399;
+        border-color: #34d399;
+      }
+      50% {
+        background-color: #ef4444;
+        color: #ffffff;
+        box-shadow: 0 0 16px #ef4444, inset 0 0 8px #f87171;
+        border-color: #f87171;
+      }
+    }
+    .blink-leak {
+      animation: blinkLeakGreen 1s infinite ease-in-out;
+      font-weight: 800;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+      padding: 3px 8px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      border: 1px solid #10b981;
+    }
+    .master-bar {
+      background: linear-gradient(180deg, #0f213d, #091528);
+      border: 1px solid #1e3a67;
+      border-radius: 12px;
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .pick-chk { width:15px !important; height:15px; accent-color:var(--cyan); cursor:pointer; margin:0; flex-shrink:0; }
     .card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-    .pname { font-size:15px; font-weight:800; }
+    .pname { font-size:14.5px; font-weight:800; }
     .badge { font-size:10px; font-weight:800; padding:4px 8px; border-radius:999px; text-transform:uppercase; letter-spacing:.03em; }
     .b-signed_in { background:rgba(16,185,129,.18); color:#6ee7b7; border:1px solid rgba(16,185,129,.35); }
     .b-not_signed_in { background:rgba(148,163,184,.14); color:#cbd5e1; border:1px solid rgba(148,163,184,.25); }
     .b-open { background:rgba(34,211,238,.18); color:#67e8f9; border:1px solid rgba(34,211,238,.4); }
     .b-confirm { background:rgba(245,158,11,.2); color:#fcd34d; border:1px solid rgba(245,158,11,.45); }
-    .meta { font-size:11px; color:var(--muted); font-family:ui-monospace,monospace; background:var(--panel2); border:1px solid #162844; border-radius:10px; padding:9px 10px; display:flex; flex-direction:column; gap:6px; }
-    .proxy-select { padding:6px 8px; font-size:11px; border-radius:8px; font-family:ui-monospace,monospace; }
+    .meta { font-size:11px; color:var(--muted); font-family:'JetBrains Mono',ui-monospace,monospace; background:var(--panel2); border:1px solid #152847; border-radius:10px; padding:9px 10px; display:flex; flex-direction:column; gap:6px; }
+    .proxy-select { padding:6px 8px; font-size:11px; border-radius:8px; font-family:'JetBrains Mono',ui-monospace,monospace; }
     .loc-ok { color:#6ee7b7; }
     .loc-flag { color:#fcd34d; }
     .loc-err { color:#fda4af; }
-    .yt-line { font-family:system-ui,sans-serif; font-size:10px; font-weight:700; display:inline-flex; align-items:center; gap:5px; }
+    .yt-line { font-family:inherit; font-size:10.5px; font-weight:700; display:inline-flex; align-items:center; gap:5px; }
     .warn-inline { font-size:10px; color:#fcd34d; background:rgba(245,158,11,.14); border:1px solid rgba(245,158,11,.35); border-radius:8px; padding:5px 8px; }
     .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; }
-    .actions button { flex:1; padding:8px 10px; font-size:11px; }
+    .actions button { flex:1; padding:7.5px 10px; font-size:11px; }
     .confirm-box { background:rgba(245,158,11,.12); border:1px solid rgba(245,158,11,.35); border-radius:10px; padding:8px; font-size:11px; color:#fde68a; }
     .confirm-box .row { margin-top:6px; }
     .toast { margin-bottom:14px; font-size:12px; padding:10px 14px; border-radius:10px; background:rgba(34,211,238,.14); border:1px solid rgba(34,211,238,.35); color:#cffafe; display:none; }
     .toast.err { background:rgba(244,63,94,.16); border-color:rgba(244,63,94,.4); color:#fecdd3; }
-    .info-foot { margin-top:20px; background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:14px 16px; font-size:12px; color:var(--muted); line-height:1.55; }
+    .info-foot { margin-top:20px; background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:12px 15px; font-size:11.5px; color:var(--muted); line-height:1.55; }
     .info-foot strong { color:#e2e8f0; }
-    .mono { font-family:ui-monospace,monospace; color:#67e8f9; }
+    .mono { font-family:'JetBrains Mono',ui-monospace,monospace; color:#67e8f9; }
     .toggle-row { display:flex; align-items:center; gap:8px; margin-top:8px; font-size:11px; color:#cbd5e1; }
     .toggle-row input { width:auto; accent-color:var(--cyan); }
-    .strip { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:12px 14px; margin-bottom:14px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
     .mini-label { font-size:10px; font-weight:800; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
-    .mini-input { padding:6px 9px; font-size:11px; border-radius:8px; width:auto; }
-    .drawer { background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:16px; margin-bottom:16px; display:none; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; }
-    .drawer.open { display:grid; }
-    .drawer-box { background:var(--panel2); border:1px solid #162844; border-radius:12px; padding:12px; display:flex; flex-direction:column; gap:10px; }
+    .mini-input { padding:6px 9px; font-size:11.5px; border-radius:8px; width:auto; }
+    .drawer { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; }
+    .drawer-box { background:var(--panel2); border:1px solid #162844; border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
     .drawer-title { font-size:13px; font-weight:800; color:var(--cyan); }
     .saved-item { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; background:var(--panel); border:1px solid var(--border); border-radius:9px; padding:8px 10px; font-size:11px; }
     .saved-item-main { min-width:0; flex:1; }
     .saved-item-label { font-weight:800; color:#f8fafc; margin-bottom:2px; }
-    .saved-item-val { color:var(--muted); word-break:break-word; font-family:ui-monospace,monospace; font-size:10px; }
+    .saved-item-val { color:var(--muted); word-break:break-word; font-family:'JetBrains Mono',ui-monospace,monospace; font-size:10px; }
     .filter-bar { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:12px 14px; margin-bottom:14px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
     .fchip { background:var(--panel2); border:1px solid var(--border); color:#cbd5e1; border-radius:999px; padding:6px 11px; font-size:11px; font-weight:700; cursor:pointer; }
     .fchip:hover { border-color:var(--cyan); }
-    .fchip.active { background:rgba(34,211,238,.16); border-color:var(--cyan); color:#f8fafc; }
+    .fchip.active { background:rgba(37,99,235,.25); border-color:#60a5fa; color:#fff; }
     .fchip.warn { border-color:rgba(244,63,94,.45); color:#fda4af; }
-    .timer-pill { font-family:ui-monospace,monospace; font-size:11px; font-weight:800; color:#fcd34d; background:rgba(245,158,11,.15); border:1px solid rgba(245,158,11,.4); border-radius:999px; padding:4px 10px; display:none; }
+    .timer-pill { font-family:'JetBrains Mono',ui-monospace,monospace; font-size:11px; font-weight:800; color:#fcd34d; background:rgba(245,158,11,.15); border:1px solid rgba(245,158,11,.4); border-radius:999px; padding:4px 10px; display:none; }
     .grp-badge { font-size:10px; font-weight:800; padding:2px 7px; border-radius:6px; border:1px solid rgba(255,255,255,.15); color:#071120; }
     .note-preview { font-size:11px; color:#cbd5e1; background:rgba(15,23,42,.65); border:1px solid #1e3354; border-radius:8px; padding:6px 8px; white-space:pre-wrap; word-break:break-word; }
     .edit-box { background:var(--panel2); border:1px solid #23406b; border-radius:10px; padding:9px; display:flex; flex-direction:column; gap:7px; }
     .edit-box input, .edit-box textarea, .edit-box select { font-size:11px; padding:6px 8px; border-radius:8px; }
     .edit-box textarea { min-height:54px; font-family:inherit; }
-    .alert-banner { background:rgba(244,63,94,.14); border:1px solid rgba(244,63,94,.45); border-radius:14px; padding:11px 15px; margin-bottom:14px; display:none; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:#fecdd3; }
-    .disk-tag { font-size:10px; color:#94a3b8; font-family:ui-monospace,monospace; }
+    .alert-banner { background:rgba(244,63,94,.14); border:1px solid rgba(244,63,94,.45); border-radius:12px; padding:11px 15px; margin-bottom:14px; display:none; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:#fecdd3; }
+    .disk-tag { font-size:10px; color:#94a3b8; font-family:'JetBrains Mono',ui-monospace,monospace; }
     .export-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:10px; padding-top:10px; border-top:1px solid #162844; }
+    .chrome-tbl-wrap { overflow-x:auto; border:1px solid var(--border); border-radius:12px; background:var(--panel2); margin-bottom:12px; }
+    .chrome-tbl { width:100%; border-collapse:collapse; font-size:11.5px; text-align:left; }
+    .chrome-tbl thead th { background:#0a1830; color:#94a3b8; font-size:10px; font-weight:800; text-transform:uppercase; letter-spacing:.05em; padding:9px 11px; border-bottom:1px solid var(--border); white-space:nowrap; }
+    .chrome-tbl tbody tr { border-bottom:1px solid #132544; transition:background .12s; }
+    .chrome-tbl tbody tr:last-child { border-bottom:0; }
+    .chrome-tbl tbody tr:hover { background:rgba(34,211,238,.05); }
+    .chrome-tbl tbody tr.row-dup { opacity:.76; }
+    .chrome-tbl td { padding:9px 11px; vertical-align:top; }
+    .acct-line { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px; font-family:'JetBrains Mono',ui-monospace,monospace; font-size:11px; }
+    .acct-line:last-child { margin-bottom:0; }
+    .acct-tag { font-family:inherit; font-size:9.5px; font-weight:800; padding:2px 6px; border-radius:5px; white-space:nowrap; }
+    .acct-ok { background:rgba(16,185,129,.18); color:#6ee7b7; border:1px solid rgba(16,185,129,.35); }
+    .acct-miss { background:rgba(245,158,11,.2); color:#fcd34d; border:1px solid rgba(245,158,11,.45); }
+    .status-badge { display:inline-block; font-size:10px; font-weight:800; padding:3px 8px; border-radius:6px; white-space:nowrap; }
+    .sb-ok { background:rgba(16,185,129,.15); color:#6ee7b7; border:1px solid rgba(16,185,129,.35); }
+    .sb-part { background:rgba(245,158,11,.18); color:#fcd34d; border:1px solid rgba(245,158,11,.45); }
+    .sb-new { background:rgba(37,99,235,.22); color:#93c5fd; border:1px solid rgba(96,165,250,.45); }
+    @media (max-width: 960px) {
+      .sidebar { position:fixed; left:-285px; transition:left .2s ease; height:100vh; }
+      .sidebar.open { left:0; box-shadow:12px 0 36px rgba(0,0,0,.6); }
+      .mob-menu-btn { display:inline-flex; align-items:center; gap:5px; }
+      .wrap { padding:14px; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="top">
-      <div>
-        <h1>Vantage Play — Portable Profile Manager</h1>
-        <div class="sub">
-          Everything in one folder: <span id="rootPath" class="mono">./</span>
-          · Browser: <span id="browserPath" class="mono">System Chrome</span>
-        </div>
-      </div>
-      <div class="stats">
-        <div class="stat"><div class="label">Profiles</div><div class="val" id="statTotal">0</div></div>
-        <div class="stat"><div class="label">Signed In</div><div class="val" style="color:#34d399" id="statSigned">0</div></div>
-        <div class="stat"><div class="label">Open Now</div><div class="val" style="color:#22d3ee" id="statOpen">0</div></div>
-        <div class="stat"><div class="label">Proxies</div><div class="val" style="color:#fbbf24" id="statProxies">0</div></div>
-      </div>
-    </div>
-
-    <div id="toast" class="toast"></div>
-
-    <div id="legacyBanner" class="banner" style="display:none">
-      <div>
-        <strong>Existing profiles found in <span id="legacyPath" class="mono"></span></strong> —
-        <span id="legacyDetail"></span>. Copy them into this single folder so everything stays together.
-      </div>
-      <button class="btn-cyan" id="migrateBtn" type="button">Copy Existing Profiles Here</button>
-    </div>
-
-    <div id="activeDeadBanner" class="alert-banner">
-      <div><strong id="activeDeadText">Active profile proxy offline</strong></div>
-      <div class="row">
-        <button class="btn-rose" id="showDeadProfilesBtn" type="button" style="padding:6px 10px;font-size:11px">Show Dead Profiles</button>
-        <button class="btn-dark" id="recheckActiveBannerBtn" type="button" style="padding:6px 10px;font-size:11px">Re-Check Active</button>
-      </div>
-    </div>
-
-    <div class="bar">
-      <div>
-        <label>How many profiles do you want?</label>
-        <div class="row" style="flex-wrap:nowrap">
-          <input id="countInput" type="number" min="1" max="50" value="10" style="max-width:86px" />
-          <button class="btn-cyan" id="saveCountBtn" type="button">Create / Save</button>
-          <button class="btn-dark" id="openFolderBtn" type="button">Open Folder</button>
-        </div>
-        <div class="row" style="margin-top:10px">
-          <select id="defaultViewMode" style="max-width:165px;padding:7px 10px;font-size:11px">
-            <option value="desktop">Default: Desktop View</option>
-            <option value="android">Default: Mobile (Android)</option>
-            <option value="iphone">Default: Mobile (iPhone)</option>
-          </select>
-          <button class="btn-dark" id="clearAllCacheBtn" type="button" style="padding:7px 11px;font-size:11px" title="Clears temporary cache only — all Google/YouTube logins stay safe">Clear All Caches</button>
-          <button class="btn-rose" id="closeAllBtn" type="button" style="padding:7px 11px;font-size:11px" title="Closes all open profile browser windows cleanly">Close All Open</button>
-        </div>
-      </div>
-
-      <div>
-        <label>YouTube Video / Live Link to Launch</label>
-        <div class="row" style="flex-wrap:nowrap">
-          <input id="urlInput" type="text" placeholder="https://www.youtube.com/watch?v=..." />
-          <button class="btn-green" id="launchAllBtn" type="button">Launch Signed-In</button>
-        </div>
-        <div class="row" style="margin-top:10px">
-          <select id="savedLinksSelect" style="max-width:220px;padding:6px 9px;font-size:11px">
-            <option value="">Load Saved Link Preset...</option>
-          </select>
-          <button class="btn-dark" id="toggleToolsBtn" type="button" style="padding:6px 11px;font-size:11px">Saved Links &amp; Snippets</button>
-          <button class="btn-dark" id="checkDiskBtn" type="button" style="padding:6px 11px;font-size:11px">Check Disk Sizes</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="strip">
-      <div class="row" style="gap:10px">
-        <span class="mini-label">Window Grid:</span>
-        <select id="tileLayoutSelect" class="mini-input">
-          <option value="auto">Auto Grid</option>
-          <option value="2x2">2×2 Grid</option>
-          <option value="3x3">3×3 Grid</option>
-          <option value="4x4">4×4 Grid</option>
-          <option value="off">Off</option>
-        </select>
-        <input id="screenWInput" class="mini-input" type="number" min="800" max="7680" value="1920" style="width:68px" title="Screen width in px" />
-        <span style="font-size:11px;color:var(--muted)">×</span>
-        <input id="screenHInput" class="mini-input" type="number" min="600" max="4320" value="1080" style="width:68px" title="Screen height in px" />
-        <span class="mini-label" style="margin-left:6px">Batch Wave:</span>
-        <input id="batchSizeInput" class="mini-input" type="number" min="1" max="25" value="5" style="width:52px" title="Profiles launched per wave" />
-        <input id="batchDelayInput" class="mini-input" type="number" min="0" max="30" value="2" style="width:50px" title="Pause seconds between waves" />
-        <span style="font-size:10px;color:var(--muted)">s</span>
-        <button class="btn-dark" id="saveLayoutBtn" type="button" style="padding:6px 10px;font-size:11px">Save</button>
-      </div>
-      <div class="row" style="gap:8px">
-        <span class="mini-label">Auto-Close:</span>
-        <input id="timerMinutesInput" class="mini-input" type="number" min="1" max="1440" value="60" style="width:60px" title="Minutes before cleanly closing open browsers" />
-        <span style="font-size:10px;color:var(--muted)">min</span>
-        <button class="btn-amber" id="startTimerBtn" type="button" style="padding:6px 10px;font-size:11px">Start Timer</button>
-        <button class="btn-dark" id="cancelTimerBtn" type="button" style="padding:6px 10px;font-size:11px;display:none">Cancel</button>
-        <span id="timerCountdown" class="timer-pill"></span>
-      </div>
-    </div>
-
-    <div id="toolsDrawer" class="drawer">
-      <div class="drawer-box">
-        <div class="drawer-title">Saved Link Presets</div>
-        <div class="row">
-          <input id="newLinkLabel" class="mini-input" type="text" placeholder="Label (e.g. Main Channel)" style="flex:1;min-width:120px" />
-          <input id="newLinkUrl" class="mini-input" type="text" placeholder="https://..." style="flex:1.5;min-width:160px" />
-          <button class="btn-cyan" id="addLinkBtn" type="button" style="padding:6px 10px;font-size:11px">Save</button>
-        </div>
-        <div id="savedLinksList" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow-y:auto"></div>
-      </div>
-
-      <div class="drawer-box">
-        <div class="drawer-title">Saved Drafts &amp; Copy Snippets (Manual Copy Only)</div>
-        <div class="row">
-          <input id="newSnippetLabel" class="mini-input" type="text" placeholder="Draft label" style="flex:1;min-width:120px" />
-          <button class="btn-cyan" id="addSnippetBtn" type="button" style="padding:6px 10px;font-size:11px">Save Draft</button>
-        </div>
-        <textarea id="newSnippetText" placeholder="Save notes or draft text to review and copy manually..." style="min-height:58px;font-family:inherit;font-size:12px"></textarea>
-        <div id="snippetsList" style="display:flex;flex-direction:column;gap:6px;max-height:170px;overflow-y:auto"></div>
-      </div>
-    </div>
-
-    <div class="proxy-panel">
-      <div class="proxy-head">
+  <div class="app-shell">
+    <aside class="sidebar" id="appSidebar">
+      <div class="brand">
+        <div class="brand-mark">VP</div>
         <div>
-          <div class="proxy-title">Proxies &amp; Mixed-File Auto-Detect (HTTP · HTTPS · SOCKS4 · SOCKS5)</div>
-          <div class="proxy-note">Import <strong>one mixed file</strong> (<span class="mono">.txt</span> / <span class="mono">.csv</span>) or paste HTTP, HTTPS, SOCKS4 &amp; SOCKS5 together. We detect counts for each type, auto-probe bare <span class="mono">ip:port</span> lines, test alive vs dead &amp; YouTube HTTPS, and let you choose which type to use or rotate.</div>
-        </div>
-        <div class="row">
-          <button class="btn-dark" id="toggleListBtn" type="button">Show Proxy List (0)</button>
-          <button class="btn-dark" id="toggleImportBtn" type="button">Hide Box</button>
+          <div class="brand-title">Vantage Play</div>
+          <div class="brand-sub">Portable Profile Manager</div>
         </div>
       </div>
 
-      <div id="importBody">
-        <textarea id="proxyTextarea" placeholder="Mix any types together in one file or paste here:&#10;http://user:pass@1.2.3.4:8080&#10;socks4://5.6.7.8:1080&#10;socks5://user:pass@9.10.11.12:1080&#10;89.230.243.11:1080   (auto-detected when tested!)&#10;# HTTP&#10;45.38.107.97:6014:username:password"></textarea>
-        <input type="file" id="proxyFileInput" accept=".txt,.csv,.list,.conf,.log" style="display:none" />
-        <div class="row" style="margin-top:10px">
-          <select id="defaultScheme" style="max-width:155px" title="Used only for bare ip:port lines without http:// or socks5://">
-            <option value="auto">Auto-Detect Bare</option>
-            <option value="socks5">Fallback: SOCKS5</option>
-            <option value="socks4">Fallback: SOCKS4</option>
-            <option value="http">Fallback: HTTP</option>
-            <option value="https">Fallback: HTTPS</option>
-          </select>
-          <button class="btn-dark" id="importFileBtn" type="button">Import File (.txt/.csv)</button>
-          <button class="btn-cyan" id="importReplaceBtn" type="button">Import &amp; Replace</button>
-          <button class="btn-dark" id="importAppendBtn" type="button">Append</button>
-          <button class="btn-green" id="checkAllIpsBtn" type="button">Test All Proxies</button>
-          <button class="btn-amber" id="cleanAssignBtn" type="button">Remove Dead &amp; Assign</button>
-          <button class="btn-rose" id="clearProxiesBtn" type="button">Clear All</button>
-        </div>
-
-        <div class="row" style="margin-top:10px;gap:16px">
-          <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
-            <input type="checkbox" id="ytCheckToggle" checked />
-            <span>Also run HTTPS <strong>YouTube reachability check</strong> (blocks, CAPTCHA &amp; sign-in flags)</span>
-          </label>
-          <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
-            <input type="checkbox" id="onlyYtOkToggle" />
-            <span>Remove Dead keeps <strong>only YouTube OK</strong> proxies</span>
-          </label>
-          <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
-            <input type="checkbox" id="stickySignedInToggle" checked />
-            <span><strong>Sticky signed-in profiles</strong> (keep working IP on signed-in accounts)</span>
-          </label>
+      <div>
+        <div class="side-group-label">Workspace</div>
+        <div class="nav-list">
+          <button type="button" class="nav-btn active" data-nav="profiles">
+            <span>All Browser Profiles</span>
+            <span class="nav-count" id="sideProfCount">0</span>
+          </button>
+          <button type="button" class="nav-btn" data-nav="import">
+            <span>Import Chrome / USB</span>
+            <span class="nav-count">Copy</span>
+          </button>
+          <button type="button" class="nav-btn" data-nav="proxies">
+            <span>Proxies &amp; Auto-Detect</span>
+            <span class="nav-count" id="sideProxyCount">0</span>
+          </button>
+          <button type="button" class="nav-btn" data-nav="grid">
+            <span>Window Grid &amp; Timer</span>
+            <span class="nav-count" id="sideTimerBadge">Grid</span>
+          </button>
+          <button type="button" class="nav-btn" data-nav="cleanup">
+            <span>Bloat &amp; Cache Cleanup</span>
+            <span class="nav-count" style="color:#6ee7b7">Safe</span>
+          </button>
+          <button type="button" class="nav-btn" data-nav="tools">
+            <span>Launch Links &amp; Presets</span>
+            <span class="nav-count" id="sideLinksCount">0</span>
+          </button>
         </div>
       </div>
 
-      <div class="mode-bar">
-        <div class="row" style="gap:10px">
-          <span style="font-size:11px;font-weight:800;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em">Which Proxy Type To Use:</span>
-          <select id="proxyFilterMode" style="max-width:215px;padding:7px 10px;font-size:12px">
-            <option value="all_rotate">Rotate All Alive (Any Type)</option>
-            <option value="socks5">Use Only SOCKS5</option>
-            <option value="socks4">Use Only SOCKS4</option>
-            <option value="socks_all">Use Only SOCKS (4 + 5)</option>
-            <option value="http">Use Only HTTP</option>
-            <option value="https">Use Only HTTPS</option>
-            <option value="http_all">Use Only HTTP + HTTPS</option>
-          </select>
-          <button class="btn-cyan" id="rotateNowBtn" type="button" style="padding:7px 11px;font-size:11px">Rotate / Apply Now</button>
+      <div class="side-box">
+        <div class="side-group-label" style="padding:0;margin:0">Profile Slots &amp; Default View</div>
+        <div class="row" style="flex-wrap:nowrap">
+          <input id="countInput" type="number" min="1" max="500" value="10" style="width:74px;padding:7px 9px" title="Total profile folders (1-500)" />
+          <button class="btn-cyan" id="saveCountBtn" type="button" style="flex:1;padding:7px 9px;font-size:11px">Save Slots</button>
         </div>
-        <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
-          <input type="checkbox" id="rotateOnLaunchToggle" />
-          <span>Auto-rotate IP on each <strong>Watch Video</strong> launch</span>
-        </label>
-      </div>
-
-      <div class="export-row">
-        <span class="mini-label">Health &amp; Export:</span>
-        <button class="btn-dark" id="checkActiveProxiesBtn" type="button" style="padding:5px 10px;font-size:11px">Check Active Proxies</button>
-        <button class="btn-dark" data-export-scope="alive" data-export-type="all" type="button" style="padding:5px 9px;font-size:11px">Export Alive (.txt)</button>
-        <button class="btn-dark" data-export-scope="yt_ok" data-export-type="all" type="button" style="padding:5px 9px;font-size:11px">Export YouTube OK</button>
-        <button class="btn-dark" data-export-scope="alive" data-export-type="http" type="button" style="padding:5px 9px;font-size:11px">HTTP</button>
-        <button class="btn-dark" data-export-scope="alive" data-export-type="https" type="button" style="padding:5px 9px;font-size:11px">HTTPS</button>
-        <button class="btn-dark" data-export-scope="alive" data-export-type="socks4" type="button" style="padding:5px 9px;font-size:11px">SOCKS4</button>
-        <button class="btn-dark" data-export-scope="alive" data-export-type="socks5" type="button" style="padding:5px 9px;font-size:11px">SOCKS5</button>
-      </div>
-
-      <div class="proxy-stats" id="proxyStatsBar"></div>
-      <div class="type-grid" id="proxyTypeGrid"></div>
-
-      <div class="ask-bar" id="chooseModePrompt">
-        <div class="ask-title" id="askTitle">Scan complete — which proxy type do you want to use?</div>
-        <div class="ask-sub" id="askSub"></div>
-        <div class="row" id="askButtons"></div>
-      </div>
-
-      <div class="progress-wrap" id="progressWrap">
-        <div class="progress-top">
-          <span id="progressText">Testing proxies...</span>
-          <button class="btn-rose" type="button" id="stopCheckBtn" style="padding:4px 10px;font-size:10px">Stop</button>
-        </div>
-        <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
-      </div>
-
-      <div class="proxy-list" id="proxyList"></div>
-    </div>
-
-    <div class="filter-bar">
-      <div class="row" style="gap:8px;flex:1;min-width:260px">
-        <input id="profileSearchInput" class="mini-input" type="text" placeholder="Search name, email, group, note, IP, country..." style="flex:1;min-width:200px;max-width:340px" />
-        <button type="button" class="fchip active" data-pfilter="all">All</button>
-        <button type="button" class="fchip" data-pfilter="signed_in">Signed In</button>
-        <button type="button" class="fchip" data-pfilter="open">Open Now</button>
-        <button type="button" class="fchip" data-pfilter="dead_proxy" id="deadFilterChip">Dead Proxy</button>
-        <button type="button" class="fchip" data-pfilter="mobile">Mobile View</button>
-      </div>
-      <div class="row" style="gap:8px">
-        <select id="groupFilterSelect" class="mini-input" style="max-width:170px">
-          <option value="">All Groups</option>
+        <select id="defaultViewMode" style="padding:7px 9px;font-size:11.5px">
+          <option value="desktop">Default: Desktop View</option>
+          <option value="android">Default: Mobile (Android)</option>
+          <option value="iphone">Default: Mobile (iPhone)</option>
         </select>
-        <button type="button" class="btn-green" id="launchGroupBtn" style="padding:6px 10px;font-size:11px;display:none">Launch Group</button>
-        <button type="button" class="btn-rose" id="closeGroupBtn" style="padding:6px 10px;font-size:11px;display:none">Close Group</button>
-        <span id="visibleCountLabel" class="disk-tag"></span>
       </div>
-    </div>
 
-    <div id="grid" class="grid"></div>
+      <div class="side-box">
+        <div class="side-group-label" style="padding:0;margin:0">Quick Utilities</div>
+        <div class="side-actions">
+          <button class="btn-dark" id="openFolderBtn" type="button">Open Profile Folder</button>
+          <button class="btn-dark" id="checkDiskBtn" type="button">Check Disk Sizes</button>
+          <button class="btn-dark" id="clearAllCacheBtn" type="button" title="Clears temporary cache only — all logins stay safe">Clear Temporary Caches</button>
+          <button class="btn-rose" id="closeAllBtn" type="button" title="Closes all open profile browser windows cleanly">Close All Open Windows</button>
+        </div>
+      </div>
 
-    <div class="info-foot">
-      <div><strong>One folder &amp; safe updates:</strong> Profiles (<span class="mono">./profiles/</span>), proxies (<span class="mono">./proxies.json</span>), and state (<span class="mono">./manager-state.json</span>) stay completely separate from <span class="mono">server.mjs</span> — replacing only <span class="mono">server.mjs</span> upgrades your dashboard without touching any signed-in accounts. You can also drop a portable Chrome/Chromium folder into <span class="mono">./chrome/</span>. Note: Chrome encrypts logins with your OS keyring, so moving a folder to a <em>different</em> PC/OS usually requires signing in once again.</div>
-      <div id="linuxStoreRow" class="toggle-row" style="display:none">
-        <input type="checkbox" id="basicStoreToggle" />
-        <label for="basicStoreToggle" style="margin:0;text-transform:none;letter-spacing:0;color:#cbd5e1;font-weight:600;cursor:pointer">
-          Linux Portable Login Mode (<span class="mono">--password-store=basic</span>) — helps keep new profiles readable when copied to another Linux PC (less protected on disk; do not toggle on already-signed-in profiles or Chrome will sign them out).
-        </label>
+      <div class="side-foot">
+        <div>Folder: <span id="rootPath" class="mono">./</span></div>
+        <div style="margin-top:3px">Browser: <span id="browserPath" class="mono">System Chrome</span></div>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <div class="wrap">
+        <div class="topbar">
+          <div class="top-left">
+            <button type="button" class="mob-menu-btn" id="mobileMenuBtn">Sidebar</button>
+            <div>
+              <h1 id="mainViewTitle">All Browser Profiles</h1>
+              <div class="sub" id="mainViewSub">Every profile card displays account emails, proxy assignment, IP location, view mode &amp; direct actions right in front of you.</div>
+            </div>
+          </div>
+          <div class="row" style="gap:10px;align-items:center">
+            <div style="background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:3px;display:flex;align-items:center;gap:3px" title="One-click switch between Desktop and Android Phone view">
+              <button type="button" id="dashViewDesktopBtn" class="btn-dark" style="padding:6px 12px;font-size:11px;border-radius:8px">Desktop</button>
+              <button type="button" id="dashViewAndroidBtn" class="btn-dark" style="padding:6px 12px;font-size:11px;border-radius:8px">Android Phone</button>
+            </div>
+            <div class="stats">
+              <div class="stat"><div class="label">Profiles</div><div class="val" id="statTotal">0</div></div>
+              <div class="stat"><div class="label">Signed In</div><div class="val" style="color:#34d399" id="statSigned">0</div></div>
+              <div class="stat"><div class="label">Open Now</div><div class="val" style="color:#22d3ee" id="statOpen">0</div></div>
+              <div class="stat"><div class="label">Proxies</div><div class="val" style="color:#fbbf24" id="statProxies">0</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="toast" class="toast"></div>
+
+        <div id="legacyBanner" class="banner" style="display:none">
+          <div>
+            <strong>Existing profiles found in <span id="legacyPath" class="mono"></span></strong> —
+            <span id="legacyDetail"></span>. Copy them into this single folder so everything stays together.
+          </div>
+          <button class="btn-cyan" id="migrateBtn" type="button">Copy Existing Profiles Here</button>
+        </div>
+
+        <div id="leakAlertBanner" class="alert-banner" style="display:none;background:#350c0c;border:1px solid #ef4444;color:#fef2f2">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span class="blink-leak">⚠️ IP LEAK DETECTED</span>
+            <div>
+              <strong id="leakAlertTitle">Profile #X is open and exposing your real IP (Nigeria)!</strong>
+              <div id="leakAlertDetail" style="font-size:11px;color:#fca5a5;margin-top:2px">Your real home network IP is exposed to websites. Close this browser or switch its proxy immediately.</div>
+            </div>
+          </div>
+          <div class="row" style="gap:8px">
+            <button class="btn-rose" id="stopLeakingNowBtn" type="button" style="padding:6px 12px;font-size:11px;font-weight:800">⏹️ Stop Leaking Window</button>
+            <button class="btn-dark" id="dismissLeakWarningBtn" type="button" style="padding:6px 10px;font-size:11px">Continue Anyway</button>
+          </div>
+        </div>
+
+        <div id="activeDeadBanner" class="alert-banner">
+          <div><strong id="activeDeadText">Active profile proxy offline</strong></div>
+          <div class="row">
+            <button class="btn-rose" id="showDeadProfilesBtn" type="button" style="padding:6px 10px;font-size:11px">Show Dead Profiles</button>
+            <button class="btn-dark" id="recheckActiveBannerBtn" type="button" style="padding:6px 10px;font-size:11px">Re-Check Active</button>
+          </div>
+        </div>
+
+        <!-- SECTION: IMPORT CHROME & FLASH DRIVE PROFILES -->
+        <div id="sysChromePanel" class="proxy-panel" style="display:none;border-color:rgba(34,211,238,.45)">
+          <div class="proxy-head">
+            <div>
+              <div class="proxy-title">Scan &amp; Copy Profiles from System Chrome or External Flash Drive (Login-Only · Zero Duplicates)</div>
+              <div class="proxy-note" id="sysChromeSubtitle">Scanning your computer for Chrome profiles, already-imported slots, and nested sub-accounts...</div>
+            </div>
+            <div class="row">
+              <button class="btn-amber" id="sysChromeSelectMissingBtn" type="button" style="padding:6px 10px;font-size:11px">Select Missing / New Only</button>
+              <button class="btn-dark" id="sysChromeMultiFilterBtn" type="button" style="padding:6px 10px;font-size:11px;display:none">Multi-Account Only (0)</button>
+              <button class="btn-dark" id="sysChromeSelectAllBtn" type="button" style="padding:6px 10px;font-size:11px">Select All</button>
+              <button class="btn-blue" id="sysChromeCloseBtn" type="button" style="padding:6px 12px;font-size:11px">Back to Profiles</button>
+            </div>
+          </div>
+
+          <div style="background:var(--panel2);border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px">
+            <div class="row" style="justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <span style="font-size:11px;font-weight:800;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em">Source Drive / Folder:</span>
+                <button class="btn-cyan" id="srcSystemChromeBtn" type="button" style="padding:5px 10px;font-size:11px">This PC (System Chrome)</button>
+                <span id="externalDrivesChips" class="row" style="gap:6px;flex-wrap:wrap"></span>
+                <button class="btn-dark" id="refreshDrivesBtn" type="button" style="padding:5px 9px;font-size:11px" title="Detect newly plugged-in USB / flash drives">Refresh USB Drives</button>
+              </div>
+              <span id="sysSourceModeBadge" class="disk-tag">Source: System Chrome</span>
+            </div>
+            <div class="row" style="gap:8px;flex-wrap:nowrap">
+              <input id="customSourcePathInput" type="text" placeholder="Paste USB / flash drive or backup folder path (e.g. E:\\ChromeBackup or /media/usb/profiles)..." style="flex:1;padding:7px 10px;font-size:12px" />
+              <button class="btn-dark" id="browseSourceFolderBtn" type="button" style="padding:7px 11px;font-size:11px;white-space:nowrap">Browse Folder...</button>
+              <button class="btn-cyan" id="scanSourceFolderBtn" type="button" style="padding:7px 12px;font-size:11px;white-space:nowrap">Scan Folder</button>
+            </div>
+          </div>
+          <div class="mode-bar" style="margin-top:0;margin-bottom:10px">
+            <div class="row" style="gap:10px;flex-wrap:wrap">
+              <span style="font-size:11px;font-weight:800;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em">What To Copy:</span>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0;background:var(--panel);border:1px solid rgba(34,211,238,.4);padding:6px 10px;border-radius:8px" title="Copies ONLY Cookies, Preferences, Local State & login storage — skips Extensions, IndexedDB & History so GBs shrink to MBs">
+                <input type="radio" name="sysChromeCopyMode" id="sysModeLoginOnly" value="login_only" checked />
+                <span><strong>Login-Only Fast Copy</strong> <span id="sysModeLoginSize" class="mono" style="font-size:10px"></span> (no extensions/bloat)</span>
+              </label>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0;background:var(--panel);border:1px solid var(--border);padding:6px 10px;border-radius:8px" title="Copies everything in the profile except temporary caches">
+                <input type="radio" name="sysChromeCopyMode" id="sysModeFull" value="full" />
+                <span><strong>Full Profile</strong> <span id="sysModeFullSize" class="mono" style="font-size:10px"></span></span>
+              </label>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0;background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.4);padding:6px 10px;border-radius:8px" title="Creates 1 separate dashboard profile slot for each missing nested sub-account email inside a Chrome profile">
+                <input type="checkbox" id="sysSplitSubAccountsToggle" checked />
+                <span style="color:#e9d5ff"><strong>Split sub-accounts into separate slots</strong></span>
+              </label>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.35);padding:6px 10px;border-radius:8px" title="Automatically skips accounts already present in ./profiles/ and imports ONLY missing accounts">
+                <input type="checkbox" id="sysSkipDuplicatesToggle" checked />
+                <span style="color:#a7f3d0"><strong>Skip existing (no duplicates)</strong></span>
+              </label>
+            </div>
+            <span id="sysChromeMultiSummary" style="font-size:11px;color:#ddd6fe;display:none"></span>
+          </div>
+          <div id="sysChromeSummaryPills" class="proxy-stats" style="margin-top:0;margin-bottom:10px;display:none"></div>
+          <div id="sysChromeResumeBanner" class="banner" style="display:none;margin-bottom:10px">
+            <div>
+              <strong id="sysChromeResumeTitle">Unfinished Chrome copy found!</strong>
+              <div id="sysChromeResumeSub" style="font-size:11px;color:#cbd5e1;margin-top:2px"></div>
+            </div>
+            <div class="row">
+              <button class="btn-green" id="sysChromeResumeBtn" type="button" style="padding:6px 11px;font-size:11px">Resume Where I Stopped</button>
+              <button class="btn-dark" id="sysChromeDiscardBtn" type="button" style="padding:6px 10px;font-size:11px">Start Fresh</button>
+            </div>
+          </div>
+          <div id="sysChromeLockWarn" class="warn-inline" style="display:none;margin-bottom:10px;font-size:11px;padding:8px 10px">
+            Chrome looks like it is currently open. Close all System Chrome windows first so cookie files copy cleanly without being skipped.
+          </div>
+          <div id="sysChromeProgressBox" style="display:none;background:var(--panel2);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px">
+            <div class="row" style="justify-content:space-between;margin-bottom:6px">
+              <strong id="sysChromeOverallText" style="font-size:12px;color:#f8fafc">Copying...</strong>
+              <div class="row" style="gap:6px">
+                <span id="sysChromeOverallEta" class="disk-tag"></span>
+                <button class="btn-rose" id="sysChromeCancelBtn" type="button" style="padding:4px 9px;font-size:10px;display:none">Pause / Stop</button>
+                <button class="btn-green" id="sysChromeResumeInlineBtn" type="button" style="padding:4px 10px;font-size:10px;display:none">Resume</button>
+                <button class="btn-dark" id="sysChromeDismissJobBtn" type="button" style="padding:4px 9px;font-size:10px;display:none">Done</button>
+              </div>
+            </div>
+            <div class="progress-bar" style="margin-bottom:10px"><div class="progress-fill" id="sysChromeOverallFill"></div></div>
+            <div id="sysChromeItemProgress" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto"></div>
+          </div>
+          <div id="sysChromeList" class="chrome-tbl-wrap"></div>
+          <div class="row" style="justify-content:space-between">
+            <span id="sysChromeFooterInfo" style="font-size:11px;color:#94a3b8">Copies into <strong>new empty slots</strong> in <span class="mono">./profiles/</span> (skips existing accounts to avoid duplicates). Your original Chrome folder is <strong>never modified</strong>.</span>
+            <button class="btn-green" id="sysChromeCopyBtn" type="button">Copy Selected Safely</button>
+          </div>
+        </div>
+
+        <!-- SECTION: BLOAT & CACHE CLEANUP -->
+        <div id="cleanupPanel" class="proxy-panel" style="display:none;border-color:rgba(16,185,129,.45)">
+          <div class="proxy-head">
+            <div>
+              <div class="proxy-title" style="color:var(--green)">Profile Bloat &amp; Cache Cleanup Utility (Preserves All Logins)</div>
+              <div class="proxy-note" id="cleanupSubtitle">Strips heavy browser caches, extension bloat &amp; unused files without ever signing you out of YouTube or any other website.</div>
+            </div>
+            <div class="row">
+              <button class="btn-dark" id="cleanupScanBtn" type="button" style="padding:6px 10px;font-size:11px">Re-Scan Profiles</button>
+              <button class="btn-blue" id="cleanupCloseBtn" type="button" style="padding:6px 12px;font-size:11px">Back to Profiles</button>
+            </div>
+          </div>
+
+          <div style="background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.35);border-radius:10px;padding:9px 12px;margin-bottom:12px;font-size:11px;color:#d1fae5;line-height:1.5">
+            <strong>100% Login Safe Across Every Website:</strong> Clearing caches or stripping bloat <strong>NEVER deletes</strong> <span class="mono">Cookies</span>, <span class="mono">Preferences</span>, <span class="mono">Local Storage</span>, <span class="mono">Session Storage</span>, <span class="mono">Login Data</span>, <span class="mono">Web Data</span>, or <span class="mono">Local State</span>. You stay logged into YouTube AND all your other sites.
+          </div>
+
+          <div id="cleanupStatsGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:12px">
+            <div class="stat"><div class="label">Total Disk Used</div><div class="val" id="cleanupTotSize">0 MB</div></div>
+            <div class="stat"><div class="label">Safe Cache Bloat</div><div class="val" style="color:#22d3ee" id="cleanupCacheSize">0 MB</div></div>
+            <div class="stat"><div class="label">Extensions &amp; Bloat</div><div class="val" style="color:#fbbf24" id="cleanupBloatSize">0 MB</div></div>
+            <div class="stat"><div class="label">IndexedDB (Kept Safe)</div><div class="val" style="color:#a7f3d0" id="cleanupIdbSize">0 MB</div></div>
+          </div>
+
+          <div class="mode-bar" style="margin-top:0;margin-bottom:12px">
+            <div class="row" style="gap:14px;flex-wrap:wrap">
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0" title="Every time you close a profile window after watching or browsing, automatically removes temporary caches only — keeps ALL website logins 100% safe">
+                <input type="checkbox" id="autoCleanOnExitToggle" />
+                <span><strong>Auto-clean safe caches after closing any profile</strong> (never signs out any website)</span>
+              </label>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0" title="Leave unchecked so websites that store auth tokens inside IndexedDB remain signed in">
+                <input type="checkbox" id="cleanupIncludeIdbToggle" />
+                <span style="color:#fde68a">Also strip heavy IndexedDB during Bloat Strip (may log out offline/web-app sites)</span>
+              </label>
+            </div>
+            <div class="row" style="gap:8px">
+              <button class="btn-cyan" id="cleanupCacheOnlyBtn" type="button" style="padding:7px 12px;font-size:11px">Clean Caches Only (Safe Anytime)</button>
+              <button class="btn-green" id="cleanupStripBloatBtn" type="button" style="padding:7px 12px;font-size:11px">Strip Extensions &amp; Bloat (Keep Logins)</button>
+            </div>
+          </div>
+
+          <div id="cleanupProfileList" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:8px;max-height:360px;overflow-y:auto"></div>
+        </div>
+
+        <!-- SECTION: PROXIES & AUTO-DETECT -->
+        <div id="proxiesSectionPanel" class="proxy-panel" style="display:none">
+          <div class="proxy-head">
+            <div>
+              <div class="proxy-title">Proxies &amp; Mixed-File Auto-Detect (HTTP · HTTPS · SOCKS4 · SOCKS5)</div>
+              <div class="proxy-note">Import <strong>one mixed file</strong> (<span class="mono">.txt</span> / <span class="mono">.csv</span>) or paste HTTP, HTTPS, SOCKS4 &amp; SOCKS5 together. Test alive vs dead &amp; YouTube HTTPS, and choose which type to rotate or assign.</div>
+            </div>
+            <div class="row">
+              <button class="btn-dark" id="toggleListBtn" type="button">Show Proxy List (0)</button>
+              <button class="btn-dark" id="toggleImportBtn" type="button">Hide Box</button>
+              <button class="btn-blue" id="backFromProxiesBtn" type="button">Back to Profiles</button>
+            </div>
+          </div>
+
+          <div id="importBody">
+            <textarea id="proxyTextarea" placeholder="Mix any types together in one file or paste here:&#10;http://user:pass@1.2.3.4:8080&#10;socks4://5.6.7.8:1080&#10;socks5://user:pass@9.10.11.12:1080&#10;89.230.243.11:1080   (auto-detected when tested!)&#10;# HTTP&#10;45.38.107.97:6014:username:password"></textarea>
+            <input type="file" id="proxyFileInput" accept=".txt,.csv,.list,.conf,.log" style="display:none" />
+            <div class="row" style="margin-top:10px">
+              <select id="defaultScheme" style="max-width:155px" title="Used only for bare ip:port lines without http:// or socks5://">
+                <option value="auto">Auto-Detect Bare</option>
+                <option value="socks5">Fallback: SOCKS5</option>
+                <option value="socks4">Fallback: SOCKS4</option>
+                <option value="http">Fallback: HTTP</option>
+                <option value="https">Fallback: HTTPS</option>
+              </select>
+              <button class="btn-dark" id="importFileBtn" type="button">Import File (.txt/.csv)</button>
+              <button class="btn-cyan" id="importReplaceBtn" type="button">Import &amp; Replace</button>
+              <button class="btn-dark" id="importAppendBtn" type="button">Append</button>
+              <button class="btn-green" id="checkAllIpsBtn" type="button">Test All Proxies</button>
+              <button class="btn-amber" id="cleanAssignBtn" type="button">Remove Dead &amp; Assign</button>
+              <button class="btn-rose" id="clearProxiesBtn" type="button">Clear All</button>
+            </div>
+
+            <div class="row" style="margin-top:10px;gap:16px">
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
+                <input type="checkbox" id="ytCheckToggle" checked />
+                <span>Also run HTTPS <strong>YouTube reachability check</strong> (blocks, CAPTCHA &amp; sign-in flags)</span>
+              </label>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
+                <input type="checkbox" id="onlyYtOkToggle" />
+                <span>Remove Dead keeps <strong>only YouTube OK</strong> proxies</span>
+              </label>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
+                <input type="checkbox" id="stickySignedInToggle" checked />
+                <span><strong>Sticky signed-in profiles</strong> (keep working IP on signed-in accounts)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="mode-bar">
+            <div class="row" style="gap:10px">
+              <span style="font-size:11px;font-weight:800;color:#cbd5e1;text-transform:uppercase;letter-spacing:.04em">Which Proxy Type To Use:</span>
+              <select id="proxyFilterMode" style="max-width:215px;padding:7px 10px;font-size:12px">
+                <option value="all_rotate">Rotate All Alive (Any Type)</option>
+                <option value="socks5">Use Only SOCKS5</option>
+                <option value="socks4">Use Only SOCKS4</option>
+                <option value="socks_all">Use Only SOCKS (4 + 5)</option>
+                <option value="http">Use Only HTTP</option>
+                <option value="https">Use Only HTTPS</option>
+                <option value="http_all">Use Only HTTP + HTTPS</option>
+              </select>
+              <button class="btn-cyan" id="rotateNowBtn" type="button" style="padding:7px 11px;font-size:11px">Rotate / Apply Now</button>
+            </div>
+            <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
+              <input type="checkbox" id="rotateOnLaunchToggle" />
+              <span>Auto-rotate IP on each <strong>Watch Video</strong> launch</span>
+            </label>
+          </div>
+
+          <div class="export-row">
+            <span class="mini-label">Health &amp; Export:</span>
+            <button class="btn-dark" id="checkActiveProxiesBtn" type="button" style="padding:5px 10px;font-size:11px">Check Active Proxies</button>
+            <button class="btn-dark" data-export-scope="alive" data-export-type="all" type="button" style="padding:5px 9px;font-size:11px">Export Alive (.txt)</button>
+            <button class="btn-dark" data-export-scope="yt_ok" data-export-type="all" type="button" style="padding:5px 9px;font-size:11px">Export YouTube OK</button>
+            <button class="btn-dark" data-export-scope="alive" data-export-type="http" type="button" style="padding:5px 9px;font-size:11px">HTTP</button>
+            <button class="btn-dark" data-export-scope="alive" data-export-type="https" type="button" style="padding:5px 9px;font-size:11px">HTTPS</button>
+            <button class="btn-dark" data-export-scope="alive" data-export-type="socks4" type="button" style="padding:5px 9px;font-size:11px">SOCKS4</button>
+            <button class="btn-dark" data-export-scope="alive" data-export-type="socks5" type="button" style="padding:5px 9px;font-size:11px">SOCKS5</button>
+          </div>
+
+          <div class="proxy-stats" id="proxyStatsBar"></div>
+          <div class="type-grid" id="proxyTypeGrid"></div>
+
+          <div class="ask-bar" id="chooseModePrompt">
+            <div class="ask-title" id="askTitle">Scan complete — which proxy type do you want to use?</div>
+            <div class="ask-sub" id="askSub"></div>
+            <div class="row" id="askButtons"></div>
+          </div>
+
+          <div class="progress-wrap" id="progressWrap">
+            <div class="progress-top">
+              <span id="progressText">Testing proxies...</span>
+              <button class="btn-rose" type="button" id="stopCheckBtn" style="padding:4px 10px;font-size:10px">Stop</button>
+            </div>
+            <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+          </div>
+
+          <div class="proxy-list" id="proxyList"></div>
+        </div>
+
+        <!-- SECTION: WINDOW GRID, BATCH WAVE & AUTO-CLOSE TIMER -->
+        <div id="gridSectionPanel" class="proxy-panel" style="display:none">
+          <div class="proxy-head">
+            <div>
+              <div class="proxy-title">Android Phone Farm Grid, Resizing &amp; Open Delay Timer</div>
+              <div class="proxy-note">Resize miniature Android phone windows so 10, 20, 50, or 100 screens fit cleanly side-by-side without overlapping, and open one after another every 2–3 seconds.</div>
+            </div>
+            <div class="row">
+              <button class="btn-cyan" id="setAllAndroidBtn" type="button" style="padding:6px 11px;font-size:11px">Switch All Profiles to Android Mode</button>
+              <button class="btn-blue" id="backFromGridBtn" type="button">Back to Profiles</button>
+            </div>
+          </div>
+
+          <div class="drawer" style="margin-bottom:14px">
+            <div class="drawer-box">
+              <div class="drawer-title">Phone Farm Grid &amp; Window Resize</div>
+              <div>
+                <label>Grid Layout Preset (up to 100 Windows on 1 Screen)</label>
+                <select id="tileLayoutSelect" title="Works cleanly for Android Phone Farm, iPhone & Desktop windows">
+                  <option value="auto">Auto Phone-Farm Fit (scales from 2 to 100 screens)</option>
+                  <option value="phone_farm_auto">Portrait Phone Farm Auto (9:16 tiles)</option>
+                  <option value="mobile_row">Android Row Strip (up to 10 across)</option>
+                  <option value="10x1">10×1 Grid (10 windows)</option>
+                  <option value="10x2">10×2 Grid (20 windows)</option>
+                  <option value="10x3">10×3 Grid (30 windows)</option>
+                  <option value="10x4">10×4 Grid (40 windows)</option>
+                  <option value="10x5">10×5 Grid (50 windows)</option>
+                  <option value="12x4">12×4 Grid (48 windows)</option>
+                  <option value="15x4">15×4 Grid (60 windows)</option>
+                  <option value="20x5">20×5 Grid (100 Phone Farm — Portrait)</option>
+                  <option value="25x4">25×4 Grid (100 Phone Farm — Slim)</option>
+                  <option value="10x10">10×10 Grid (100 Mini Tiles)</option>
+                  <option value="8x2">8×2 Grid (16 windows)</option>
+                  <option value="6x2">6×2 Grid (12 windows)</option>
+                  <option value="5x2">5×2 Grid (10 windows)</option>
+                  <option value="4x4">4×4 Grid (16 windows)</option>
+                  <option value="3x3">3×3 Grid (9 windows)</option>
+                  <option value="2x2">2×2 Grid (4 windows)</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+              <div class="row">
+                <div style="flex:1">
+                  <label>Custom Window Width (px, 0=Auto)</label>
+                  <input id="tileCustomWInput" type="number" min="0" max="1200" value="0" placeholder="0 = Auto-fit" />
+                </div>
+                <div style="flex:1">
+                  <label>Custom Window Height (px, 0=Auto)</label>
+                  <input id="tileCustomHInput" type="number" min="0" max="1400" value="0" placeholder="0 = Auto-fit" />
+                </div>
+                <div style="flex:1">
+                  <label>Android App Zoom Scale (0=Auto)</label>
+                  <input id="mobileScaleInput" type="number" min="0" max="1.5" step="0.05" value="0" placeholder="0 = Auto" title="Automatically shrinks webpage inside tiny 100-window tiles so video players fit cleanly" />
+                </div>
+              </div>
+              <div class="row">
+                <div style="flex:1">
+                  <label>Your Monitor Width (px)</label>
+                  <input id="screenWInput" type="number" min="800" max="7680" value="1920" />
+                </div>
+                <div style="flex:1">
+                  <label>Your Monitor Height (px)</label>
+                  <input id="screenHInput" type="number" min="600" max="4320" value="1080" />
+                </div>
+              </div>
+              <div id="gridPreviewHint" style="background:rgba(34,211,238,.08);border:1px solid rgba(34,211,238,.3);border-radius:8px;padding:7px 10px;font-size:11px;color:#cffafe">
+                20×5 fits 100 Android screens on 1920×1080 (~92×198px each)
+              </div>
+              <label class="chk-row" style="margin:0;text-transform:none;letter-spacing:0">
+                <input type="checkbox" id="tileCompactAppToggle" checked />
+                <span>Compact Android Frame (--app mode: removes tab/address bar so 100 phones fit cleanly)</span>
+              </label>
+            </div>
+
+            <div class="drawer-box">
+              <div class="drawer-title">One-By-One Open Delay &amp; Auto-Close Timer</div>
+              <div class="row">
+                <div style="flex:1">
+                  <label>Open Next Profile Every (seconds)</label>
+                  <input id="gridStaggerDelayInput" type="number" min="0" max="30" value="3" title="Opens Profile 1 -> waits 3s -> opens Profile 2 into next grid slot" />
+                </div>
+                <div style="flex:1">
+                  <label>Wave Pause Size (if 0s above)</label>
+                  <input id="batchSizeInput" type="number" min="1" max="25" value="5" />
+                </div>
+                <div style="flex:1">
+                  <label>Wave Pause (sec)</label>
+                  <input id="batchDelayInput" type="number" min="0" max="30" value="2" />
+                </div>
+              </div>
+              <div class="row" style="gap:8px">
+                <button class="btn-cyan" id="saveLayoutBtn" type="button" style="flex:1">Save Grid, Size &amp; Delay Settings</button>
+                <button class="btn-dark" id="resetTileSizeBtn" type="button" title="Reset custom width/height/zoom back to Auto-Fit">Reset to Auto-Fit</button>
+              </div>
+              <div style="border-top:1px solid #162844;padding-top:10px;margin-top:4px">
+                <label>Auto-Close All Open Windows After (Minutes)</label>
+                <div class="row">
+                  <input id="timerMinutesInput" type="number" min="1" max="1440" value="60" style="width:90px" />
+                  <button class="btn-amber" id="startTimerBtn" type="button">Start Timer</button>
+                  <button class="btn-dark" id="cancelTimerBtn" type="button" style="display:none">Cancel Timer</button>
+                  <span id="timerCountdown" class="timer-pill"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="info-foot" style="margin-top:0">
+            <div><strong>One folder &amp; safe updates:</strong> Profiles (<span class="mono">./profiles/</span>), proxies (<span class="mono">./proxies.json</span>), and state (<span class="mono">./manager-state.json</span>) stay separate from <span class="mono">server.mjs</span>. Dropping a portable Chrome folder inside <span class="mono">./chrome/</span> works automatically.</div>
+            <div id="linuxStoreRow" class="toggle-row" style="display:none">
+              <input type="checkbox" id="basicStoreToggle" />
+              <label for="basicStoreToggle" style="margin:0;text-transform:none;letter-spacing:0;color:#cbd5e1;font-weight:600;cursor:pointer">
+                Linux Portable Login Mode (<span class="mono">--password-store=basic</span>) — helps keep new profiles readable across Linux PCs (do not toggle on already-signed-in profiles).
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- SECTION: LAUNCH LINKS & PRESETS -->
+        <div id="toolsDrawer" class="proxy-panel" style="display:none">
+          <div class="proxy-head">
+            <div>
+              <div class="proxy-title">Launch Links &amp; Saved Presets</div>
+              <div class="proxy-note">Paste a YouTube or website link to open profiles right away, or save favorite links and copy snippets for later.</div>
+            </div>
+            <button class="btn-blue" id="backFromToolsBtn" type="button">Back to Profiles</button>
+          </div>
+
+          <div style="background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.35);border-radius:12px;padding:12px 14px;margin-bottom:14px">
+            <div style="font-size:12px;font-weight:800;color:#6ee7b7;margin-bottom:8px">Quick Link Launchpad (Paste Link → Pick How Many Profiles → Start)</div>
+            <div class="row" style="gap:8px;flex-wrap:wrap">
+              <input id="toolsLaunchUrlInput" type="text" placeholder="Paste YouTube video / channel link (https://www.youtube.com/watch?v=...)..." style="flex:2;min-width:240px" />
+              <div class="row" style="gap:5px;flex-wrap:nowrap">
+                <span class="mini-label">Profiles:</span>
+                <input id="toolsLaunchCountInput" type="number" min="1" max="500" value="2" style="width:72px" title="How many profiles to open sequentially" />
+              </div>
+              <div class="row" style="gap:5px;flex-wrap:nowrap">
+                <span class="mini-label">Delay(s):</span>
+                <input id="toolsStaggerInput" type="number" min="0" max="30" value="3" style="width:62px" title="Seconds between opening each window" />
+              </div>
+              <button class="btn-green" id="toolsLaunchBtn" type="button">Start Opening in Grid</button>
+            </div>
+          </div>
+
+          <div class="drawer">
+            <div class="drawer-box">
+              <div class="drawer-title">Saved Link Presets</div>
+              <div class="row">
+                <input id="newLinkLabel" class="mini-input" type="text" placeholder="Label (e.g. Main Video)" style="flex:1;min-width:120px" />
+                <input id="newLinkUrl" class="mini-input" type="text" placeholder="https://youtube.com/..." style="flex:1.5;min-width:160px" />
+                <button class="btn-cyan" id="addLinkBtn" type="button" style="padding:6px 10px;font-size:11px">Save Link</button>
+              </div>
+              <div id="savedLinksList" style="display:flex;flex-direction:column;gap:6px;max-height:260px;overflow-y:auto"></div>
+            </div>
+
+            <div class="drawer-box">
+              <div class="drawer-title">Saved Notes &amp; Text Snippets</div>
+              <div class="row">
+                <input id="newSnippetLabel" class="mini-input" type="text" placeholder="Note label" style="flex:1;min-width:120px" />
+                <button class="btn-cyan" id="addSnippetBtn" type="button" style="padding:6px 10px;font-size:11px">Save Note</button>
+              </div>
+              <textarea id="newSnippetText" placeholder="Save notes or text snippets to copy manually..." style="min-height:58px;font-family:inherit;font-size:12px"></textarea>
+              <div id="snippetsList" style="display:flex;flex-direction:column;gap:6px;max-height:230px;overflow-y:auto"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SECTION: PROFILES MAIN VIEW -->
+        <div id="profilesMainSection">
+          <div class="launch-bar" style="border-color:rgba(16,185,129,.35)">
+            <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:9px">
+              <div style="flex:2;min-width:260px">
+                <label style="margin-bottom:4px">1. Paste YouTube Link (or Type Search Keyword)</label>
+                <div class="row" style="gap:6px;flex-wrap:nowrap">
+                  <input id="urlInput" type="text" placeholder="https://www.youtube.com/watch?v=... (or paste multiple via Multi-Links)" style="flex:1" />
+                  <button class="btn-dark" id="quickSaveUrlBtn" type="button" style="padding:8px 10px;font-size:11px;white-space:nowrap" title="Save this link into Launch Links & Presets">Save Link</button>
+                </div>
+              </div>
+              <div style="min-width:130px">
+                <label style="margin-bottom:4px">Search Engine</label>
+                <select id="searchEngineSelect" style="padding:8px 10px;font-size:12px" title="Used if you type a keyword instead of a URL">
+                  <option value="google">Google</option>
+                  <option value="youtube">YouTube</option>
+                  <option value="bing">Bing</option>
+                  <option value="duckduckgo">DuckDuckGo</option>
+                </select>
+              </div>
+              <div style="min-width:165px;max-width:210px">
+                <label style="margin-bottom:4px">Saved Link Presets</label>
+                <select id="savedLinksSelect" style="padding:8px 10px;font-size:12px">
+                  <option value="">Load Saved Link...</option>
+                </select>
+              </div>
+              <div style="align-self:flex-end">
+                <button class="btn-dark" id="toggleMultiUrlBtn" type="button" style="padding:9px 12px">Multi-Links</button>
+              </div>
+            </div>
+
+            <div class="row" style="gap:10px;flex-wrap:wrap;padding-top:9px;border-top:1px solid #152847;align-items:flex-end">
+              <div>
+                <label style="margin-bottom:4px">2. How Many Profiles?</label>
+                <div class="row" style="gap:4px;flex-wrap:nowrap">
+                  <input id="launchCountInput" type="number" min="1" max="500" placeholder="All" style="width:68px;padding:7px 9px;font-size:12px;font-weight:800" title="Exact number of profiles to open (e.g. 2, 10, 50, 100). Leave blank for All." />
+                  <button type="button" class="btn-dark" data-qty="2" style="padding:6px 8px;font-size:10px">2</button>
+                  <button type="button" class="btn-dark" data-qty="10" style="padding:6px 8px;font-size:10px">10</button>
+                  <button type="button" class="btn-dark" data-qty="50" style="padding:6px 8px;font-size:10px">50</button>
+                  <button type="button" class="btn-dark" data-qty="100" style="padding:6px 8px;font-size:10px">100</button>
+                  <button type="button" class="btn-dark" data-qty="" style="padding:6px 8px;font-size:10px">All</button>
+                </div>
+              </div>
+
+              <div>
+                <label style="margin-bottom:4px">Open Scope</label>
+                <select id="launchScopeSelect" style="width:auto;min-width:138px;padding:7px 9px;font-size:11.5px" title="Choose signed-in profiles only, or any closed profiles">
+                  <option value="signed_in">Signed-In Profiles</option>
+                  <option value="all_closed">All Closed Profiles</option>
+                </select>
+              </div>
+
+              <div>
+                <label style="margin-bottom:4px">3. Open Delay (each)</label>
+                <div class="row" style="gap:4px;flex-wrap:nowrap">
+                  <input id="staggerDelayInput" type="number" min="0" max="30" value="3" style="width:58px;padding:7px 8px;font-size:12px" title="Wait X seconds before opening the next window into its grid tile" />
+                  <span class="disk-tag">sec</span>
+                </div>
+              </div>
+
+              <div>
+                <label style="margin-bottom:4px">4. Window Style &amp; Phone Farm Grid</label>
+                <div class="row" style="gap:6px;flex-wrap:nowrap">
+                  <select id="launchViewOverride" style="width:auto;min-width:148px;padding:7px 9px;font-size:11.5px" title="Force Android phone mode for all opening windows">
+                    <option value="">Style: Profile Default</option>
+                    <option value="android">Android Phone Farm</option>
+                    <option value="iphone">iPhone Mini Grid</option>
+                    <option value="desktop">Desktop Browser</option>
+                  </select>
+                  <select id="launchTilePreset" style="width:auto;min-width:160px;padding:7px 9px;font-size:11.5px" title="How opened windows arrange themselves across your screen">
+                    <option value="auto">Grid: Auto Phone Fit</option>
+                    <option value="phone_farm_auto">Grid: Portrait Farm</option>
+                    <option value="10x2">Grid: 10×2 (20)</option>
+                    <option value="10x5">Grid: 10×5 (50)</option>
+                    <option value="20x5">Grid: 20×5 (100 Phones)</option>
+                    <option value="10x10">Grid: 10×10 (100 Mini)</option>
+                    <option value="25x4">Grid: 25×4 (100 Slim)</option>
+                    <option value="off">Grid: Off</option>
+                  </select>
+                  <button type="button" class="btn-dark" id="openGridResizeBtn" style="padding:7px 9px;font-size:11px" title="Set exact Android window Width × Height or Zoom Scale">Resize...</button>
+                </div>
+              </div>
+
+              <div style="margin-left:auto">
+                <button class="btn-green" id="launchAllBtn" type="button" style="padding:9px 18px;font-size:13px">Start Opening Profiles</button>
+              </div>
+            </div>
+
+            <div id="launchQueueBanner" class="banner" style="display:none;margin-top:10px;margin-bottom:0;padding:8px 12px">
+              <div>
+                <strong id="launchQueueText">Opening 1 of 2 (Profile 1) into grid...</strong>
+                <div id="launchQueueSub" class="disk-tag" style="margin-top:2px;color:#cbd5e1"></div>
+              </div>
+              <button class="btn-rose" id="stopLaunchQueueBtn" type="button" style="padding:5px 11px;font-size:11px">Stop Queue</button>
+            </div>
+
+            <div id="multiUrlWrap" style="display:none;margin-top:8px">
+              <textarea id="multiUrlInput" placeholder="Paste multiple website links or search keywords (one per line)&#10;Profile 1 opens line 1, Profile 2 opens line 2, rotating through your list..." style="min-height:66px"></textarea>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="row" style="gap:7px;flex:1;min-width:260px">
+              <input id="profileSearchInput" class="mini-input" type="text" placeholder="Search name, email, group, note, IP, country..." style="flex:1;min-width:200px;max-width:340px" />
+              <button type="button" class="fchip active" data-pfilter="all">All</button>
+              <button type="button" class="fchip" data-pfilter="signed_in">Signed In</button>
+              <button type="button" class="fchip" data-pfilter="multi_account" id="multiAcctFilterChip">Multi-Account</button>
+              <button type="button" class="fchip" data-pfilter="open">Open Now</button>
+              <button type="button" class="fchip" data-pfilter="dead_proxy" id="deadFilterChip">Dead Proxy</button>
+              <button type="button" class="fchip" data-pfilter="leaking" id="leakingFilterChip" style="display:none;background:rgba(239,68,68,.16);color:#fca5a5;border-color:rgba(239,68,68,.4)">Leaking (0)</button>
+              <button type="button" class="fchip" data-pfilter="mobile">Mobile View</button>
+            </div>
+            <div class="row" style="gap:8px">
+              <select id="groupFilterSelect" class="mini-input" style="max-width:170px">
+                <option value="">All Groups</option>
+              </select>
+              <button type="button" class="btn-green" id="launchGroupBtn" style="padding:6px 10px;font-size:11px;display:none">Launch Group</button>
+              <button type="button" class="btn-rose" id="closeGroupBtn" style="padding:6px 10px;font-size:11px;display:none">Close Group</button>
+              <button type="button" class="btn-cyan" id="scanSubAcctsBtn" style="padding:6px 10px;font-size:11px" title="Scan already-imported ./profiles/ to detect nested or missing sub-accounts and split them without duplicates">Scan Sub-Accounts</button>
+              <span id="visibleCountLabel" class="disk-tag"></span>
+            </div>
+            <div class="row" style="gap:6px;width:100%;padding-top:8px;border-top:1px solid #152847">
+              <span class="mini-label">Pick Profiles:</span>
+              <button type="button" class="btn-dark" id="selectFirstNBtn" style="padding:5px 9px;font-size:11px">Select First N</button>
+              <button type="button" class="btn-dark" id="selectVisibleBtn" style="padding:5px 9px;font-size:11px">Select Visible</button>
+              <button type="button" class="btn-dark" id="clearSelectedBtn" style="padding:5px 9px;font-size:11px;display:none">Clear Selection</button>
+              <button type="button" class="btn-green" id="launchSelectedBtn" style="padding:5px 11px;font-size:11px;display:none">Launch Selected (0)</button>
+              <span id="selectedHintLabel" class="disk-tag">Tick checkboxes on cards to open exact profiles (e.g. 20 of 50)</span>
+            </div>
+            <div class="master-bar" style="width:100%;margin-top:10px">
+              <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+                <span class="mini-label" style="color:#67e8f9">Master Controls:</span>
+                <button type="button" class="btn-cyan" id="masterLaunchSelectedBtn" style="padding:6px 12px;font-size:11px;font-weight:800">🚀 Open All / Selected</button>
+                <button type="button" class="btn-rose" id="masterCloseAllSeqBtn" style="padding:6px 12px;font-size:11px;font-weight:800" title="Closes all open browser windows one-by-one automatically">⏹️ Close All (One-by-One)</button>
+                <button type="button" class="btn-dark" id="masterCloseAllInstantBtn" style="padding:6px 10px;font-size:11px" title="Immediately stops all running browser windows at once">Stop All (Instant)</button>
+                <button type="button" class="btn-amber" id="masterPauseAllBtn" style="padding:6px 11px;font-size:11px" title="Pauses video across all open browsers">⏸️ Pause All</button>
+                <button type="button" class="btn-green" id="masterPlayAllBtn" style="padding:6px 11px;font-size:11px" title="Plays / resumes video across all open browsers">▶️ Play All</button>
+                <button type="button" class="btn-dark" id="masterClearCacheLiveBtn" style="padding:6px 11px;font-size:11px" title="Cleans temporary caches live across all profiles while playing (keeps logins safe!)">🧹 Clear Cache All (Live)</button>
+              </div>
+              <div class="row" style="gap:8px;align-items:center">
+                <button type="button" class="btn-dark" id="testPamPamBtn" style="padding:5px 9px;font-size:10.5px" title="Test the pam-pam leak warning chime">🔊 Test "pam-pam" Alert</button>
+                <label class="chk-row" style="margin:0;font-size:11px;color:#94a3b8;cursor:pointer" title="Enable or mute the audible pam-pam alarm on IP leaks">
+                  <input type="checkbox" id="enablePamPamToggle" checked style="accent-color:#10b981" />
+                  <span>Alarm On</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div id="subAcctScanPanel" class="proxy-panel" style="display:none;border-color:rgba(167,139,250,.45)">
+            <div class="proxy-head">
+              <div>
+                <div class="proxy-title" style="color:#ddd6fe">Existing Profile Sub-Account Scanner (Zero-Duplicate Separation)</div>
+                <div class="proxy-note" id="subAcctScanSub">Scanning ./profiles/ folders for nested sub-accounts missing their own slot...</div>
+              </div>
+              <div class="row">
+                <button type="button" class="btn-dark" id="rescanSubAcctsBtn" style="padding:6px 10px;font-size:11px">Re-Scan Profiles</button>
+                <button type="button" class="btn-green" id="splitAllMissingBtn" style="padding:6px 11px;font-size:11px;display:none">Separate All Missing</button>
+                <button type="button" class="btn-blue" id="closeSubAcctScanBtn" style="padding:6px 10px;font-size:11px">Close</button>
+              </div>
+            </div>
+            <div id="subAcctScanBody" class="chrome-tbl-wrap" style="margin-bottom:0"></div>
+          </div>
+
+          <div id="grid" class="grid"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -1999,11 +4922,113 @@ function renderDashboardHtml() {
     let cancelCheck = false;
     let activeListFilter = 'all'; // 'all' | 'http' | 'https' | 'socks4' | 'socks5' | 'auto' | 'alive' | 'dead'
     let showAskPrompt = false;
-    let profileFilterStatus = 'all'; // 'all' | 'signed_in' | 'open' | 'dead_proxy' | 'mobile'
+    let activeSection = 'profiles'; // 'profiles' | 'import' | 'proxies' | 'grid' | 'cleanup' | 'tools'
+    let profileFilterStatus = 'all'; // 'all' | 'signed_in' | 'open' | 'dead_proxy' | 'leaking' | 'mobile'
     let profileFilterGroup = '';
     let profileSearchText = '';
     const editingProfiles = new Set();
+    const selectedProfiles = new Set();
+    const dismissedLeakProfiles = new Set();
+    let lastAudioAlertTime = 0;
     let timerInterval = null;
+    let audioCtx = null;
+
+    function playPamPamAlert() {
+      const toggle = document.getElementById('enablePamPamToggle');
+      if (toggle && !toggle.checked) return;
+      try {
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+        const now = audioCtx.currentTime;
+
+        // Tone 1: "Pam" (587.33 Hz, D5)
+        const osc1 = audioCtx.createOscillator();
+        const gain1 = audioCtx.createGain();
+        osc1.type = 'triangle';
+        osc1.frequency.setValueAtTime(587.33, now);
+        gain1.gain.setValueAtTime(0.32, now);
+        gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+        osc1.connect(gain1);
+        gain1.connect(audioCtx.destination);
+        osc1.start(now);
+        osc1.stop(now + 0.16);
+
+        // Tone 2: "Pam" (880 Hz, A5)
+        const osc2 = audioCtx.createOscillator();
+        const gain2 = audioCtx.createGain();
+        osc2.type = 'triangle';
+        osc2.frequency.setValueAtTime(880, now + 0.19);
+        gain2.gain.setValueAtTime(0.38, now + 0.19);
+        gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.40);
+        osc2.connect(gain2);
+        gain2.connect(audioCtx.destination);
+        osc2.start(now + 0.19);
+        osc2.stop(now + 0.40);
+      } catch (e) {
+        console.warn('Audio alert error:', e);
+      }
+    }
+
+    const SECTION_META = {
+      profiles: {
+        title: 'All Browser Profiles',
+        sub: 'Every profile card displays account emails, proxy assignment, IP location, view mode & direct actions right in front of you.'
+      },
+      import: {
+        title: 'Import Chrome & External Flash Drive Profiles',
+        sub: 'Scan System Chrome or any plugged-in USB/flash drive, auto-skip duplicates, split sub-accounts, and copy Login-Only data into ./profiles/.'
+      },
+      proxies: {
+        title: 'Proxies & Mixed-File Auto-Detect',
+        sub: 'Import HTTP, HTTPS, SOCKS4 & SOCKS5 lists together, run live & YouTube reachability tests, and rotate assignments.'
+      },
+      grid: {
+        title: 'Window Grid, Batch Waves & Timer',
+        sub: 'Configure 10-across phone tiling, screen dimensions, staggered launch waves, and automatic window close timers.'
+      },
+      cleanup: {
+        title: 'Profile Bloat & Cache Cleanup Utility',
+        sub: 'Free gigabytes of browser cache and extension bloat while keeping cookies, logins, and IndexedDB safe across all websites.'
+      },
+      tools: {
+        title: 'Launch Links & Saved Presets',
+        sub: 'Paste a YouTube link to start profiles cleanly, manage bookmark presets, and keep reusable notes.'
+      }
+    };
+
+    function setActiveSection(sec) {
+      activeSection = SECTION_META[sec] ? sec : 'profiles';
+      const meta = SECTION_META[activeSection];
+      document.getElementById('mainViewTitle').textContent = meta.title;
+      document.getElementById('mainViewSub').textContent = meta.sub;
+      document.querySelectorAll('#appSidebar .nav-btn[data-nav]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.nav === activeSection);
+      });
+      document.getElementById('profilesMainSection').style.display = activeSection === 'profiles' ? 'block' : 'none';
+      document.getElementById('sysChromePanel').style.display = activeSection === 'import' ? 'block' : 'none';
+      document.getElementById('proxiesSectionPanel').style.display = activeSection === 'proxies' ? 'block' : 'none';
+      document.getElementById('gridSectionPanel').style.display = activeSection === 'grid' ? 'block' : 'none';
+      document.getElementById('cleanupPanel').style.display = activeSection === 'cleanup' ? 'block' : 'none';
+      document.getElementById('toolsDrawer').style.display = activeSection === 'tools' ? 'block' : 'none';
+      document.getElementById('appSidebar').classList.remove('open');
+
+      if (activeSection === 'import') openSysChromePanel();
+      if (activeSection === 'cleanup') runCleanupScanUi();
+    }
+
+    document.querySelectorAll('#appSidebar .nav-btn[data-nav]').forEach((btn) => {
+      btn.addEventListener('click', () => setActiveSection(btn.dataset.nav));
+    });
+    document.getElementById('mobileMenuBtn').addEventListener('click', () => {
+      document.getElementById('appSidebar').classList.toggle('open');
+    });
+    document.getElementById('backFromProxiesBtn').addEventListener('click', () => setActiveSection('profiles'));
+    document.getElementById('backFromGridBtn').addEventListener('click', () => setActiveSection('profiles'));
+    document.getElementById('backFromToolsBtn').addEventListener('click', () => setActiveSection('profiles'));
 
     function showToast(msg, isErr) {
       const el = document.getElementById('toast');
@@ -2234,7 +5259,7 @@ function renderDashboardHtml() {
 
       const linksList = document.getElementById('savedLinksList');
       linksList.innerHTML = links.length === 0
-        ? '<div class="proxy-note">No saved link presets yet. Add one above to switch links quickly.</div>'
+        ? '<div class="proxy-note">No saved link presets yet. Paste one above to save &amp; launch anytime.</div>'
         : links.map(l =>
             '<div class="saved-item">' +
               '<div class="saved-item-main">' +
@@ -2242,7 +5267,8 @@ function renderDashboardHtml() {
                 '<div class="saved-item-val">' + esc(l.url) + '</div>' +
               '</div>' +
               '<div class="row" style="gap:4px;flex-wrap:nowrap">' +
-                '<button type="button" class="btn-dark" data-action="use-link" data-url="' + esc(l.url) + '" style="padding:4px 8px;font-size:10px">Use</button>' +
+                '<button type="button" class="btn-green" data-action="launch-link" data-url="' + esc(l.url) + '" style="padding:4px 9px;font-size:10px">Start</button>' +
+                '<button type="button" class="btn-dark" data-action="use-link" data-url="' + esc(l.url) + '" style="padding:4px 8px;font-size:10px">Load</button>' +
                 '<button type="button" class="btn-rose" data-action="del-link" data-id="' + esc(l.id) + '" style="padding:4px 7px;font-size:10px">✕</button>' +
               '</div>' +
             '</div>'
@@ -2283,19 +5309,23 @@ function renderDashboardHtml() {
       const pill = document.getElementById('timerCountdown');
       const cancelBtn = document.getElementById('cancelTimerBtn');
       const startBtn = document.getElementById('startTimerBtn');
+      const sideBadge = document.getElementById('sideTimerBadge');
       if (!endsAt || endsAt <= Date.now()) {
         pill.style.display = 'none';
         cancelBtn.style.display = 'none';
         startBtn.style.display = 'inline-block';
+        if (sideBadge) { sideBadge.textContent = 'Grid'; sideBadge.style.color = ''; }
         return;
       }
       const remainSec = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000));
       const mm = Math.floor(remainSec / 60);
       const ss = String(remainSec % 60).padStart(2, '0');
-      pill.textContent = 'Closing in ' + mm + ':' + ss;
+      const txt = mm + ':' + ss;
+      pill.textContent = 'Closing in ' + txt;
       pill.style.display = 'inline-block';
       cancelBtn.style.display = 'inline-block';
       startBtn.style.display = 'none';
+      if (sideBadge) { sideBadge.textContent = txt; sideBadge.style.color = '#fcd34d'; }
     }
 
     function renderGrid(data) {
@@ -2309,13 +5339,15 @@ function renderDashboardHtml() {
 
       const filtered = data.profiles.filter((p) => {
         if (profileFilterStatus === 'signed_in' && p.status !== 'signed_in') return false;
+        if (profileFilterStatus === 'multi_account' && !(p.accountCount > 1)) return false;
         if (profileFilterStatus === 'open' && !p.isOpen) return false;
         if (profileFilterStatus === 'dead_proxy' && !p.isDeadProxy) return false;
+        if (profileFilterStatus === 'leaking' && !p.isLeaking) return false;
         if (profileFilterStatus === 'mobile' && p.effectiveViewMode === 'desktop') return false;
         if (profileFilterGroup && p.group !== profileFilterGroup) return false;
         if (q) {
           const hay = [
-            p.name, p.customName, p.displayName, p.email, p.group, p.note,
+            p.name, p.customName, p.displayName, p.email, (p.accounts || []).join(' '), p.group, p.note,
             p.proxy ? (p.proxy.scheme + ' ' + p.proxy.host + ':' + p.proxy.port) : 'direct',
             p.location ? (p.location.country || '') + ' ' + (p.location.countryCode || '') + ' ' + (p.location.city || '') + ' ' + (p.location.ip || '') : '',
             p.effectiveViewMode
@@ -2346,20 +5378,48 @@ function renderDashboardHtml() {
           ? fmtBytesCompact(p.diskSize.totalBytes) + ' (' + fmtBytesCompact(p.diskSize.cacheBytes) + ' cache)'
           : '';
 
-        return '<div class="card ' + esc(p.status) + '">' +
+        const accts = Array.isArray(p.accounts) ? p.accounts : (p.email ? [p.email] : []);
+        const acctCount = accts.length;
+        const extraAcctsHtml = acctCount > 1
+          ? '<div style="background:rgba(167,139,250,.1);border:1px solid rgba(167,139,250,.3);border-radius:7px;padding:6px 8px;font-size:10px;color:#e9d5ff;line-height:1.4">' +
+              '<div><strong>' + acctCount + ' Google Accounts Inside:</strong> ' + accts.map(a => esc(a)).join(', ') + '</div>' +
+              '<button type="button" class="btn-cyan" data-action="split-accounts" data-index="' + p.index + '"' + (p.isOpen ? ' disabled' : '') + ' style="margin-top:5px;padding:4px 9px;font-size:10px">Split into ' + acctCount + ' Separate Profiles</button>' +
+            '</div>'
+          : '';
+
+        const isSelected = selectedProfiles.has(p.index);
+        return '<div class="card ' + esc(p.status) + (isSelected ? ' selected' : '') + (p.isLeaking ? ' leak' : '') + '">' +
           '<div class="card-head">' +
             '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<input type="checkbox" class="pick-chk" data-action="select-profile" data-index="' + p.index + '"' + (isSelected ? ' checked' : '') + ' title="Select Profile ' + p.index + ' for batch launch" />' +
               '<span class="pname">' + esc(p.displayName || p.name) + '</span>' +
               (p.customName ? '<span class="disk-tag">#' + p.index + '</span>' : '') +
+              (p.isLeaking ? '<span class="blink-leak" title="Exposing real home IP address!">⚠️ REAL IP LEAKING</span>' : '') +
+              (acctCount > 1 ? '<span class="px-tag" style="background:rgba(167,139,250,.22);color:#e9d5ff;border:1px solid rgba(167,139,250,.45)" title="Contains ' + acctCount + ' Google accounts inside this profile">' + acctCount + ' Accounts</span>' : '') +
+              (p.isSplitSubAccount ? '<span class="px-tag" style="background:rgba(167,139,250,.18);color:#ddd6fe" title="Split from ' + esc(p.splitFrom) + '">Sub #' + ((p.authuserIndex || 0) + 1) + '</span>' : '') +
               (p.group ? '<span class="grp-badge" style="background:' + esc(p.groupColor || '#22d3ee') + '">' + esc(p.group) + '</span>' : '') +
               '<span class="px-tag" title="Browser view mode">' + esc(viewLabel) + '</span>' +
             '</div>' +
             '<span class="badge b-' + esc(p.status) + '">' + badgeLabel(p.status) + '</span>' +
           '</div>' +
+          (p.isLeaking
+            ? '<div style="background:rgba(239,68,68,.18);border:1px solid #ef4444;border-radius:8px;padding:6px 9px;display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+                '<div style="font-size:11px;color:#fecaca"><strong>⚠️ IP LEAK:</strong> Real IP <strong>' + esc(p.leakIp) + '</strong> (' + esc(p.leakCountry) + ') exposed!</div>' +
+                '<button type="button" class="btn-rose" data-action="stop-profile" data-index="' + p.index + '" style="padding:4px 8px;font-size:10px;font-weight:800">Stop</button>' +
+              '</div>'
+            : '') +
           '<div class="meta">' +
-            (p.email ? '<div style="color:#6ee7b7">Account: ' + esc(p.email) + '</div>' : '<div style="color:#94a3b8">Account: not signed in yet</div>') +
-            '<div>Proxy: ' + esc(proxyMeta) + '</div>' +
+            (p.email ? '<div style="color:#6ee7b7">Account: ' + esc(p.email) + (acctCount > 1 ? ' <span style="color:#c4b5fd">(+' + (acctCount - 1) + ' more)</span>' : '') + '</div>' : '<div style="color:#94a3b8">Account: not signed in yet</div>') +
+            extraAcctsHtml +
+            (!p.proxy && proxies.length === 0
+              ? '<div style="color:#fcd34d;font-weight:700">Proxy: Direct — 0 proxies loaded in ./proxies.json (click Proxies tab)</div>'
+              : '<div>Proxy: ' + esc(proxyMeta) + '</div>') +
             '<div class="' + locClass + '">' + esc(locText) + '</div>' +
+            (p.isOpen && p.relayStatus && p.relayStatus.active
+              ? (p.relayStatus.lastError
+                  ? '<div class="loc-err">Tunnel Error: ' + esc(p.relayStatus.lastError) + '</div>'
+                  : '<div class="loc-ok">🔒 Proxy Tunnel Active (' + esc(p.relayStatus.scheme) + ' · ' + p.relayStatus.connections + ' reqs · WebRTC/DNS locked)</div>')
+              : '') +
             ytBadgeHtml(p.location) +
             (diskTxt ? '<div class="disk-tag">Disk: ' + esc(diskTxt) + '</div>' : '') +
             '<select class="proxy-select" data-action="assign-proxy" data-index="' + p.index + '">' +
@@ -2404,12 +5464,18 @@ function renderDashboardHtml() {
               '</div></div>'
             : '') +
           '<div class="actions">' +
-            '<button class="btn-cyan" type="button" data-action="launch" data-index="' + p.index + '" data-mode="signin"' + (p.isOpen ? ' disabled' : '') + '>' + (p.isOpen ? 'Open...' : (p.status === 'signed_in' ? 'Open Account' : 'Sign In')) + '</button>' +
-            '<button class="btn-green" type="button" data-action="launch" data-index="' + p.index + '" data-mode="watch"' + (p.isOpen ? ' disabled' : '') + '>Watch Video</button>' +
+            (p.isOpen
+              ? '<button class="btn-rose" type="button" data-action="stop-profile" data-index="' + p.index + '" style="font-weight:800;flex:1.4" title="Stop / close this open browser window">⏹️ Stop Window</button>' +
+                '<button class="btn-amber" type="button" style="flex:0 0 auto" data-action="pause-profile" data-index="' + p.index + '" title="Pause video in this browser">⏸️</button>' +
+                '<button class="btn-green" type="button" style="flex:0 0 auto" data-action="play-profile" data-index="' + p.index + '" title="Play/resume video in this browser">▶️</button>' +
+                '<button class="btn-cyan" type="button" style="flex:0 0 auto" data-action="clear-cache" data-index="' + p.index + '" title="Clear cache live while playing (never logs you out)">🧹</button>'
+              : '<button class="btn-cyan" type="button" data-action="launch" data-index="' + p.index + '" data-mode="signin">' + (p.status === 'signed_in' ? 'Open Account' : 'Sign In') + '</button>' +
+                '<button class="btn-green" type="button" data-action="launch" data-index="' + p.index + '" data-mode="watch">Watch Video</button>' +
+                '<button class="btn-dark" type="button" style="flex:0 0 auto" data-action="clear-cache" data-index="' + p.index + '" title="Clear temporary cache only">🧹</button>') +
             '<button class="btn-dark" type="button" style="flex:0 0 auto" data-action="edit-meta" data-index="' + p.index + '" title="Edit name, group, preset link & notes">✎</button>' +
             '<button class="btn-dark" type="button" style="flex:0 0 auto" data-action="check-ip" data-index="' + p.index + '" title="Check exit IP, country & YouTube">IP</button>' +
+            '<button class="btn-dark" type="button" style="flex:0 0 auto" data-action="launch" data-index="' + p.index + '" data-mode="test_ip"' + (p.isOpen ? ' disabled' : '') + ' title="Open this profile to browserleaks.com/ip to verify IP, Country &amp; 0 WebRTC leak inside Chrome">🌐</button>' +
             '<button class="btn-dark" type="button" style="flex:0 0 auto" data-action="swap-proxy" data-index="' + p.index + '" title="Swap to next fastest alive proxy">↻</button>' +
-            '<button class="btn-dark" type="button" style="flex:0 0 auto" data-action="clear-cache" data-index="' + p.index + '" title="Clear temporary cache only — keeps login safe">🧹</button>' +
             '<button class="btn-dark" type="button" style="flex:0 0 auto" data-action="toggle-status" data-index="' + p.index + '" data-status="' + esc(p.status) + '" title="Toggle signed-in status">✓/✕</button>' +
           '</div>' +
         '</div>';
@@ -2436,10 +5502,20 @@ function renderDashboardHtml() {
         document.getElementById('statSigned').textContent = signed;
         document.getElementById('statOpen').textContent = openN;
         document.getElementById('statProxies').textContent = data.proxiesCount;
+        document.getElementById('sideProfCount').textContent = data.profiles.length;
+        document.getElementById('sideProxyCount').textContent = data.proxiesCount;
+        document.getElementById('sideLinksCount').textContent = (data.savedLinks || []).length + (data.snippets || []).length;
         document.getElementById('closeAllBtn').disabled = openN === 0;
+
+        const isAndroid = (data.defaultViewMode || 'desktop') === 'android';
+        document.getElementById('dashViewDesktopBtn').className = isAndroid ? 'btn-dark' : 'btn-cyan';
+        document.getElementById('dashViewAndroidBtn').className = isAndroid ? 'btn-cyan' : 'btn-dark';
 
         if (!document.activeElement || document.activeElement.id !== 'defaultViewMode') {
           document.getElementById('defaultViewMode').value = data.defaultViewMode || 'desktop';
+        }
+        if (!document.activeElement || document.activeElement.id !== 'searchEngineSelect') {
+          document.getElementById('searchEngineSelect').value = data.searchEngine || 'google';
         }
         if (!document.activeElement || document.activeElement.id !== 'proxyFilterMode') {
           document.getElementById('proxyFilterMode').value = data.proxyFilterMode || 'all_rotate';
@@ -2447,14 +5523,43 @@ function renderDashboardHtml() {
         document.getElementById('rotateOnLaunchToggle').checked = Boolean(data.rotateOnLaunch);
 
         const activeElId = document.activeElement ? document.activeElement.id : '';
+        if (activeElId !== 'toolsLaunchUrlInput' && !document.getElementById('toolsLaunchUrlInput').value && data.videoUrl) {
+          document.getElementById('toolsLaunchUrlInput').value = data.videoUrl;
+        }
         if (activeElId !== 'tileLayoutSelect') document.getElementById('tileLayoutSelect').value = data.tileLayout || 'auto';
+        if (activeElId !== 'launchTilePreset') {
+          const lpSel = document.getElementById('launchTilePreset');
+          const tVal = data.tileLayout || 'auto';
+          if (!Array.from(lpSel.options).some(o => o.value === tVal)) {
+            const opt = document.createElement('option');
+            opt.value = tVal;
+            opt.textContent = 'Grid: ' + tVal;
+            lpSel.appendChild(opt);
+          }
+          lpSel.value = tVal;
+        }
+        if (activeElId !== 'launchViewOverride') document.getElementById('launchViewOverride').value = data.launchViewOverride || '';
+        document.getElementById('tileCompactAppToggle').checked = data.tileCompactApp !== false;
+        if (activeElId !== 'tileCustomWInput') document.getElementById('tileCustomWInput').value = data.tileCustomW || 0;
+        if (activeElId !== 'tileCustomHInput') document.getElementById('tileCustomHInput').value = data.tileCustomH || 0;
+        if (activeElId !== 'mobileScaleInput') document.getElementById('mobileScaleInput').value = data.mobileScaleFactor || 0;
         if (activeElId !== 'screenWInput') document.getElementById('screenWInput').value = data.screenWidth || 1920;
         if (activeElId !== 'screenHInput') document.getElementById('screenHInput').value = data.screenHeight || 1080;
         if (activeElId !== 'batchSizeInput') document.getElementById('batchSizeInput').value = data.batchSize || 5;
         if (activeElId !== 'batchDelayInput') document.getElementById('batchDelayInput').value = data.batchDelaySec !== undefined ? data.batchDelaySec : 2;
+        const stg = data.staggerDelaySec !== undefined ? data.staggerDelaySec : 3;
+        if (activeElId !== 'staggerDelayInput') document.getElementById('staggerDelayInput').value = stg;
+        if (activeElId !== 'gridStaggerDelayInput') document.getElementById('gridStaggerDelayInput').value = stg;
+        if (activeElId !== 'toolsStaggerInput') document.getElementById('toolsStaggerInput').value = stg;
+
+        updateGridPreviewHint();
+        renderLaunchQueueBanner(data.launchJob);
 
         const deadBanner = document.getElementById('activeDeadBanner');
         const deadChip = document.getElementById('deadFilterChip');
+        const multiChip = document.getElementById('multiAcctFilterChip');
+        const multiCount = data.profiles.filter(p => p.accountCount > 1).length;
+        if (multiChip) multiChip.textContent = multiCount > 0 ? 'Multi-Account (' + multiCount + ')' : 'Multi-Account';
         if (data.activeDeadCount > 0) {
           deadBanner.style.display = 'flex';
           document.getElementById('activeDeadText').textContent = data.activeDeadCount + ' active signed-in/open profile(s) currently have a DEAD proxy.';
@@ -2464,6 +5569,36 @@ function renderDashboardHtml() {
           deadBanner.style.display = 'none';
           deadChip.classList.remove('warn');
           deadChip.textContent = 'Dead Proxy';
+        }
+
+        const leakingChip = document.getElementById('leakingFilterChip');
+        const leakBanner = document.getElementById('leakAlertBanner');
+        const leakingProfiles = (data.profiles || []).filter(p => p.isOpen && p.isLeaking);
+
+        if (leakingProfiles.length > 0) {
+          if (leakingChip) {
+            leakingChip.style.display = '';
+            leakingChip.textContent = 'Leaking (' + leakingProfiles.length + ')';
+          }
+          const unDismissed = leakingProfiles.filter(p => !dismissedLeakProfiles.has(p.index));
+          if (unDismissed.length > 0) {
+            const firstLeak = unDismissed[0];
+            leakBanner.style.display = 'flex';
+            document.getElementById('leakAlertTitle').textContent =
+              'Profile #' + firstLeak.index + (leakingProfiles.length > 1 ? ' (+' + (leakingProfiles.length - 1) + ' more)' : '') +
+              ' is open and exposing your real IP: ' + (firstLeak.leakIp || data.hostIp || 'Local') + ' (' + (firstLeak.leakCountry || data.hostCountry || 'Home') + ')!';
+            document.getElementById('stopLeakingNowBtn').dataset.index = firstLeak.index;
+
+            if (Date.now() - lastAudioAlertTime > 8000) {
+              lastAudioAlertTime = Date.now();
+              playPamPamAlert();
+            }
+          } else {
+            leakBanner.style.display = 'none';
+          }
+        } else {
+          if (leakingChip) leakingChip.style.display = 'none';
+          leakBanner.style.display = 'none';
         }
 
         const banner = document.getElementById('legacyBanner');
@@ -2481,6 +5616,9 @@ function renderDashboardHtml() {
           document.getElementById('basicStoreToggle').checked = Boolean(data.portableBasicStore);
         }
 
+        const autoCleanEl = document.getElementById('autoCleanOnExitToggle');
+        if (autoCleanEl) autoCleanEl.checked = Boolean(data.autoCleanCacheOnExit);
+
         updateTimerUi(data.autoCloseEndsAt || 0);
         renderSavedLists(data);
         renderGroupControls(data);
@@ -2491,7 +5629,7 @@ function renderDashboardHtml() {
 
     document.getElementById('saveCountBtn').addEventListener('click', async () => {
       try {
-        const count = Math.max(1, Math.min(50, Number(document.getElementById('countInput').value) || 10));
+        const count = Math.max(1, Math.min(500, Number(document.getElementById('countInput').value) || 10));
         await api('/api/config', { profileCount: count, videoUrl: document.getElementById('urlInput').value.trim() });
         showToast('Saved ' + count + ' profile folders inside ./profiles/');
         await load();
@@ -2513,20 +5651,836 @@ function renderDashboardHtml() {
       } catch (e) { showToast(e.message, true); }
     });
 
-    document.getElementById('launchAllBtn').addEventListener('click', async () => {
+    // Safe, Resumable System Chrome Profile Import Drawer
+    let sysChromeProfilesCache = [];
+    let sysChromePollTimer = null;
+    let sysChromeOnlyMulti = false;
+    let sysChromeSelectedSet = new Set();
+    let activeSourcePath = '';
+
+    function itemKeyOf(p) {
+      return (p && (p.sourceKey || p.dirName)) || '';
+    }
+
+    function getSysChromeCopyMode() {
+      const fullRadio = document.getElementById('sysModeFull');
+      return (fullRadio && fullRadio.checked) ? 'full' : 'login_only';
+    }
+
+    function fmtEta(sec) {
+      if (sec === null || sec === undefined || !Number.isFinite(sec)) return 'Calculating...';
+      const s = Math.max(0, Math.round(sec));
+      if (s === 0) return 'Done';
+      if (s < 60) return '~' + s + 's left';
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      if (m < 60) return '~' + m + 'm ' + r + 's left';
+      const h = Math.floor(m / 60);
+      return '~' + h + 'h ' + (m % 60) + 'm left';
+    }
+
+    function fmtSpeed(bps) {
+      const b = Number(bps) || 0;
+      if (b <= 0) return '';
+      return (b / (1024 * 1024)).toFixed(1) + ' MB/s';
+    }
+
+    async function loadExternalDrives() {
+      const wrap = document.getElementById('externalDrivesChips');
+      if (!wrap) return;
       try {
-        const url = document.getElementById('urlInput').value.trim();
-        if (!url) { showToast('Paste a YouTube video or live link first.', true); return; }
-        await api('/api/config', { videoUrl: url });
-        const data = await api('/api/launch-signed-in', { videoUrl: url });
-        showToast('Launched ' + data.launched + ' signed-in profile(s) through their assigned proxies.');
+        const res = await api('/api/external-drives');
+        const list = res.drives || [];
+        if (list.length === 0) {
+          wrap.innerHTML = '<span class="disk-tag" style="padding:3px 6px">(No USB drive auto-detected — use Browse Folder or paste path)</span>';
+          return;
+        }
+        wrap.innerHTML = list.map((d) => {
+          const isActive = activeSourcePath && activeSourcePath.toLowerCase() === String(d.path || '').toLowerCase();
+          return '<button type="button" class="' + (isActive ? 'btn-cyan' : 'btn-dark') + '" data-drive-path="' + esc(d.path) + '" style="padding:5px 10px;font-size:11px" title="Click to scan ' + esc(d.path) + '">USB: ' + esc(d.label) + '</button>';
+        }).join('');
+      } catch {
+        wrap.innerHTML = '';
+      }
+    }
+
+    function updateSourceButtonsUi() {
+      const sysBtn = document.getElementById('srcSystemChromeBtn');
+      const badge = document.getElementById('sysSourceModeBadge');
+      if (sysBtn) sysBtn.className = activeSourcePath ? 'btn-dark' : 'btn-cyan';
+      if (badge) {
+        badge.textContent = activeSourcePath ? ('Source Folder: ' + activeSourcePath) : 'Source: This PC (System Chrome)';
+      }
+      document.querySelectorAll('#externalDrivesChips button[data-drive-path]').forEach((btn) => {
+        const hit = activeSourcePath && activeSourcePath.toLowerCase() === String(btn.dataset.drivePath || '').toLowerCase();
+        btn.className = hit ? 'btn-cyan' : 'btn-dark';
+      });
+    }
+
+    function updateSysChromeSelectedTotal() {
+      const footer = document.getElementById('sysChromeFooterInfo');
+      const mode = getSysChromeCopyMode();
+      const splitChk = document.getElementById('sysSplitSubAccountsToggle');
+      const skipChk = document.getElementById('sysSkipDuplicatesToggle');
+      const wantSplit = Boolean(splitChk && splitChk.checked);
+      const skipDupes = Boolean(skipChk ? skipChk.checked : true);
+      const chosenList = sysChromeProfilesCache.filter(p => sysChromeSelectedSet.has(itemKeyOf(p)));
+      const effectiveChosen = skipDupes ? chosenList.filter(p => p.importStatus !== 'all_imported') : chosenList;
+      const sum = effectiveChosen.reduce((acc, p) => acc + (mode === 'login_only' ? (Number(p.loginOnlySizeBytes) || 0) : (Number(p.sizeBytes) || 0)), 0);
+      const resultingSlots = effectiveChosen.reduce((acc, p) => {
+        const missCount = Array.isArray(p.missingAccounts) && p.missingAccounts.length > 0
+          ? p.missingAccounts.length
+          : Math.max(1, Number(p.accountCount) || 0);
+        if (wantSplit) {
+          return acc + (skipDupes ? missCount : Math.max(1, Number(p.accountCount) || 0));
+        }
+        return acc + 1;
+      }, 0);
+      const skippedCount = chosenList.length - effectiveChosen.length;
+      const slotNote = wantSplit
+        ? ' → adds <strong>' + resultingSlots + ' separate slot(s)</strong>'
+        : '';
+      const skipNote = skippedCount > 0 ? ' (' + skippedCount + ' already-imported folder(s) auto-skipped)' : '';
+      const note = mode === 'login_only'
+        ? '(Login-Only: copies cookies, logins &amp; Local State into ./profiles/ — skips extensions &amp; caches)'
+        : '(Full Profile: skips caches &amp; locks; resumable if PC shuts off)';
+      footer.innerHTML = 'Selected: <strong>' + effectiveChosen.length + ' folder(s)</strong>' + slotNote + skipNote + ' · Copy size: <strong class="mono">' + fmtBytesCompact(sum) + '</strong> ' + note;
+    }
+
+    function renderSysChromeCards() {
+      const list = document.getElementById('sysChromeList');
+      const mode = getSysChromeCopyMode();
+      const splitChk = document.getElementById('sysSplitSubAccountsToggle');
+      const skipChk = document.getElementById('sysSkipDuplicatesToggle');
+      const wantSplit = Boolean(splitChk && splitChk.checked);
+      const skipDupes = Boolean(skipChk ? skipChk.checked : true);
+      const visible = sysChromeOnlyMulti
+        ? sysChromeProfilesCache.filter(p => (p.accountCount || 0) > 1)
+        : sysChromeProfilesCache;
+
+      if (!sysChromeProfilesCache.length) return;
+      if (visible.length === 0) {
+        list.innerHTML = '<div style="font-size:12px;color:#94a3b8;padding:12px">No Chrome profiles have multiple Google accounts detected. Click <strong>Multi-Account Only</strong> again to view all profiles.</div>';
+        updateSysChromeSelectedTotal();
+        return;
+      }
+
+      const rowsHtml = visible.map((p) => {
+        const skey = itemKeyOf(p);
+        const isChecked = sysChromeSelectedSet.has(skey);
+        const bytes = mode === 'login_only' ? (p.loginOnlySizeBytes || 0) : (p.sizeBytes || 0);
+        const files = mode === 'login_only' ? (p.loginOnlyFileCount || 0) : (p.fileCount || 0);
+        const fullNote = mode === 'login_only' && p.sizeBytes > p.loginOnlySizeBytes
+          ? ' <span class="disk-tag">(full ' + fmtBytesCompact(p.sizeBytes) + ')</span>'
+          : '';
+        const details = Array.isArray(p.accountDetails) && p.accountDetails.length > 0
+          ? p.accountDetails
+          : (Array.isArray(p.accounts) ? p.accounts.map(e => ({ email: e, existingSlots: [], hostedSlots: [], isMissing: true })) : []);
+        const missingList = Array.isArray(p.missingAccounts) ? p.missingAccounts : [];
+        const acctCount = details.length;
+
+        const acctsHtml = details.length === 0
+          ? '<span style="font-size:11px;color:#94a3b8">' + esc(p.hasCookies ? 'Has cookies / session data' : 'No cookies detected') + '</span>'
+          : details.map((d) => {
+              let tagHtml = '';
+              if (!d.isMissing) {
+                tagHtml = '<span class="acct-tag acct-ok">Exists #' + d.existingSlots.join(', #') + '</span>';
+              } else if (Array.isArray(d.hostedSlots) && d.hostedSlots.length > 0) {
+                tagHtml = '<span class="acct-tag acct-miss">MISSING SLOT (inside #' + d.hostedSlots.join(', #') + ')</span>';
+              } else {
+                tagHtml = '<span class="acct-tag acct-miss">MISSING</span>';
+              }
+              return '<div class="acct-line"><span>' + esc(d.email) + '</span>' + tagHtml + '</div>';
+            }).join('');
+
+        let statusBadge = '<span class="status-badge sb-new">New Profile</span>';
+        let statusInfo = acctCount > 1
+          ? acctCount + ' nested accounts ready to split'
+          : acctCount === 1
+          ? 'New account not in ./profiles/'
+          : (p.hasCookies ? 'Session ready to import' : 'Empty profile');
+
+        if (p.importStatus === 'all_imported') {
+          statusBadge = '<span class="status-badge sb-ok">Already Imported</span>';
+          statusInfo = acctCount > 0
+            ? 'All ' + acctCount + ' account(s) already exist — safe to skip'
+            : 'Folder already copied earlier (Slot #' + (p.importedFolderSlots || []).join(', #') + ')';
+        } else if (p.importStatus === 'partial_missing') {
+          statusBadge = '<span class="status-badge sb-part">Partial · ' + missingList.length + ' Missing</span>';
+          statusInfo = (acctCount - missingList.length) + ' already exists; ' + missingList.length + ' sub-account(s) missing';
+        }
+
+        let targetPlanHtml = '';
+        if (skipDupes && p.importStatus === 'all_imported') {
+          targetPlanHtml = '<span style="color:#6ee7b7;font-size:11px">Skip (0 duplicates)</span>';
+        } else {
+          const toImport = (skipDupes && missingList.length > 0) ? missingList : details.map(d => d.email);
+          if (wantSplit && toImport.length > 0) {
+            targetPlanHtml = '<div style="font-size:11px;color:#e9d5ff;font-weight:700">' + toImport.length + ' separate slot(s):</div>' +
+              toImport.map(em => '<div class="disk-tag" style="color:#cbd5e1">+ ' + esc(em) + '</div>').join('');
+          } else {
+            targetPlanHtml = '<span style="font-size:11px;color:#93c5fd">1 slot (' + esc(p.dirName) + ')</span>';
+          }
+        }
+
+        const isRowDup = p.importStatus === 'all_imported';
+        const relLabel = (p.relPath && p.relPath !== p.dirName) ? p.relPath : p.dirName;
+        return '<tr class="' + (isRowDup ? 'row-dup' : '') + '">' +
+          '<td style="min-width:190px">' +
+            '<label style="display:flex;align-items:flex-start;gap:8px;margin:0;cursor:pointer;text-transform:none;letter-spacing:0">' +
+              '<input type="checkbox" class="pick-chk" data-sys-dir="' + esc(skey) + '"' + (isChecked ? ' checked' : '') + ' style="margin-top:2px" />' +
+              '<div>' +
+                '<div style="font-size:12px;font-weight:800;color:#f8fafc">' + esc(p.displayName) + (acctCount > 1 ? ' <span class="px-tag" style="background:rgba(167,139,250,.22);color:#e9d5ff">' + acctCount + ' Accts</span>' : '') + '</div>' +
+                '<div class="disk-tag" title="' + esc(relLabel) + '">' + esc(relLabel) + ' · ' + files + ' files</div>' +
+                '<div class="mono" style="font-size:10px;font-weight:800;margin-top:2px">' + fmtBytesCompact(bytes) + fullNote + '</div>' +
+              '</div>' +
+            '</label>' +
+          '</td>' +
+          '<td style="min-width:255px">' + acctsHtml + '</td>' +
+          '<td style="min-width:195px">' + statusBadge + '<div style="font-size:11px;color:#cbd5e1;margin-top:4px;line-height:1.35">' + esc(statusInfo) + '</div></td>' +
+          '<td style="min-width:170px">' + targetPlanHtml + '</td>' +
+        '</tr>';
+      }).join('');
+
+      list.innerHTML = '<table class="chrome-tbl">' +
+        '<thead><tr><th>Profile Folder &amp; Size</th><th>Detected Accounts &amp; Sub-Accounts</th><th>Status &amp; Duplicate Check</th><th>Separated Import Plan</th></tr></thead>' +
+        '<tbody>' + rowsHtml + '</tbody>' +
+      '</table>';
+      updateSysChromeSelectedTotal();
+    }
+
+    function renderSysChromeProgress(job) {
+      const box = document.getElementById('sysChromeProgressBox');
+      const resumeBanner = document.getElementById('sysChromeResumeBanner');
+      const cancelBtn = document.getElementById('sysChromeCancelBtn');
+      const resumeInlineBtn = document.getElementById('sysChromeResumeInlineBtn');
+      const dismissBtn = document.getElementById('sysChromeDismissJobBtn');
+      const copyBtn = document.getElementById('sysChromeCopyBtn');
+
+      if (!job || !job.exists) {
+        box.style.display = 'none';
+        resumeBanner.style.display = 'none';
+        if (sysChromePollTimer) { clearInterval(sysChromePollTimer); sysChromePollTimer = null; }
+        return;
+      }
+
+      const ov = job.overall || { totalBytes: 0, copiedBytes: 0, percent: 0, speedBytesPerSec: 0, etaSec: null, completedFolders: 0, totalFolders: 0 };
+      const modeTag = job.copyMode === 'full' ? 'Full Profile' : 'Login-Only';
+
+      if (job.resumable && !job.running) {
+        resumeBanner.style.display = 'flex';
+        document.getElementById('sysChromeResumeTitle').textContent = 'Unfinished ' + modeTag + ' copy (' + ov.completedFolders + ' of ' + ov.totalFolders + ' folders done · ' + ov.percent + '%)';
+        document.getElementById('sysChromeResumeSub').textContent = 'Already copied ' + fmtBytesCompact(ov.copiedBytes) + ' of ' + fmtBytesCompact(ov.totalBytes) + '. Click Resume to continue right where you stopped without re-copying finished files.';
+      } else {
+        resumeBanner.style.display = 'none';
+      }
+
+      box.style.display = 'block';
+      document.getElementById('sysChromeOverallFill').style.width = ov.percent + '%';
+      const labelPrefix = job.running ? ('Copying (' + modeTag + ')') : (job.status === 'done' ? 'Finished!' : (job.status === 'paused' ? 'Paused (safe to resume)' : 'Stopped'));
+      document.getElementById('sysChromeOverallText').textContent =
+        labelPrefix + ' · ' + ov.completedFolders + '/' + ov.totalFolders + ' folders · ' +
+        fmtBytesCompact(ov.copiedBytes) + ' / ' + fmtBytesCompact(ov.totalBytes) + ' (' + ov.percent + '%)';
+
+      const spd = fmtSpeed(ov.speedBytesPerSec);
+      const eta = job.running ? fmtEta(ov.etaSec) : (job.status === 'done' ? 'All copied!' : 'Resume anytime');
+      document.getElementById('sysChromeOverallEta').textContent = (spd ? spd + ' · ' : '') + eta;
+
+      cancelBtn.style.display = job.running ? 'inline-block' : 'none';
+      resumeInlineBtn.style.display = job.resumable ? 'inline-block' : 'none';
+      dismissBtn.style.display = !job.running ? 'inline-block' : 'none';
+      copyBtn.disabled = Boolean(job.running) || sysChromeProfilesCache.length === 0;
+
+      document.getElementById('sysChromeItemProgress').innerHTML = (job.items || []).map((it) => {
+        const badgeColor = it.status === 'done' ? '#6ee7b7' : it.status === 'copying' ? '#22d3ee' : it.status === 'paused' ? '#fcd34d' : '#94a3b8';
+        const statusTxt = it.status === 'done' ? 'Done' : it.status === 'copying' ? fmtEta(it.etaSec) : it.status === 'paused' ? 'Paused' : 'Waiting';
+        const multiTag = (it.accountCount || 0) > 1 ? ' <span class="px-tag" style="background:rgba(167,139,250,.22);color:#e9d5ff">' + it.accountCount + ' accts</span>' : '';
+        const splitExtra = (it.subTargets && it.subTargets.length) ? (' (+' + it.subTargets.length + ' split slots)') : '';
+        return '<div style="background:var(--panel);border:1px solid var(--border);border-radius:9px;padding:8px 10px">' +
+          '<div class="row" style="justify-content:space-between;font-size:11px;margin-bottom:5px">' +
+            '<span><strong>' + esc(it.displayName) + '</strong>' + multiTag + ' <span class="disk-tag">(' + esc(it.relPath || it.dirName) + ' → Profile ' + it.toIndex + splitExtra + ')</span></span>' +
+            '<span style="color:' + badgeColor + ';font-weight:700">' + esc(statusTxt) + '</span>' +
+          '</div>' +
+          '<div class="progress-bar" style="height:6px;margin-bottom:4px"><div class="progress-fill" style="width:' + it.percent + '%"></div></div>' +
+          '<div class="row" style="justify-content:space-between;font-size:10px;color:#94a3b8;font-family:ui-monospace,monospace">' +
+            '<span>' + fmtBytesCompact(it.copiedBytes) + ' / ' + fmtBytesCompact(it.totalBytes) + ' (' + it.percent + '%)</span>' +
+            '<span>' + it.copiedFiles + '/' + it.fileCount + ' files' + (it.skippedFiles ? ' · ' + it.skippedFiles + ' skipped' : '') + '</span>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    function startSysChromePolling() {
+      if (sysChromePollTimer) return;
+      sysChromePollTimer = setInterval(async () => {
+        try {
+          const snap = await api('/api/import-system-chrome/status');
+          renderSysChromeProgress(snap);
+          if (!snap.running) {
+            clearInterval(sysChromePollTimer);
+            sysChromePollTimer = null;
+            await load();
+            if (activeSection === 'import') openSysChromePanel();
+            if (snap.status === 'done') {
+              showToast('Finished copying ' + snap.overall.completedFolders + ' profile(s) into ./profiles/!');
+            }
+          }
+        } catch {}
+      }, 650);
+    }
+
+    async function checkPendingSysChromeImportOnLoad() {
+      try {
+        const snap = await api('/api/import-system-chrome/status');
+        if (snap && snap.exists && (snap.running || snap.resumable)) {
+          setActiveSection('import');
+          document.getElementById('sysChromeSubtitle').textContent = snap.running
+            ? 'Copy in progress — safe to leave open while copying.'
+            : 'Previous copy stopped before finishing — click Resume Where I Stopped to continue!';
+          renderSysChromeProgress(snap);
+          if (snap.running) startSysChromePolling();
+        }
+      } catch {}
+    }
+
+    async function openSysChromePanel(overrideSourcePath) {
+      if (typeof overrideSourcePath === 'string') {
+        activeSourcePath = overrideSourcePath.trim();
+        document.getElementById('customSourcePathInput').value = activeSourcePath;
+      }
+      const panel = document.getElementById('sysChromePanel');
+      const sub = document.getElementById('sysChromeSubtitle');
+      const warn = document.getElementById('sysChromeLockWarn');
+      const list = document.getElementById('sysChromeList');
+      const copyBtn = document.getElementById('sysChromeCopyBtn');
+      const multiBtn = document.getElementById('sysChromeMultiFilterBtn');
+      const multiSum = document.getElementById('sysChromeMultiSummary');
+      const sumPills = document.getElementById('sysChromeSummaryPills');
+      panel.style.display = 'block';
+      updateSourceButtonsUi();
+      loadExternalDrives();
+      sub.textContent = activeSourcePath
+        ? ('Scanning external drive / folder "' + activeSourcePath + '" and comparing against ./profiles/...')
+        : 'Scanning System Chrome profiles and comparing against ./profiles/ to skip duplicates...';
+      warn.style.display = 'none';
+      multiBtn.style.display = 'none';
+      multiSum.style.display = 'none';
+      sumPills.style.display = 'none';
+      list.innerHTML = '';
+      copyBtn.disabled = true;
+      try {
+        const url = activeSourcePath
+          ? ('/api/system-chrome-profiles?sourcePath=' + encodeURIComponent(activeSourcePath))
+          : '/api/system-chrome-profiles';
+        const res = await api(url);
+        if (res.pendingJob && res.pendingJob.exists) {
+          renderSysChromeProgress(res.pendingJob);
+          if (res.pendingJob.running) startSysChromePolling();
+        }
+        if (!res.found || !res.profiles.length) {
+          sysChromeProfilesCache = [];
+          sysChromeSelectedSet.clear();
+          sub.textContent = res.error || (activeSourcePath
+            ? ('No Chrome or portable profile folders found inside ' + activeSourcePath)
+            : 'No System Chrome profile folder was found on this computer.');
+          list.innerHTML = '<div style="font-size:12px;color:#94a3b8;padding:12px">' +
+            (activeSourcePath
+              ? 'Check the folder path above or pick a subfolder inside your USB flash drive containing Chrome profiles (Default, Profile 1, or profile_1).'
+              : 'Click a detected USB drive button above or click Browse Folder to scan backups from a flash drive or external folder.') +
+            '</div>';
+          updateSysChromeSelectedTotal();
+          return;
+        }
+        sysChromeProfilesCache = res.profiles;
+        const missingOrNew = res.profiles.filter(p => p.importStatus !== 'all_imported').map(itemKeyOf);
+        sysChromeSelectedSet = new Set(missingOrNew);
+        sysChromeOnlyMulti = false;
+
+        document.getElementById('sysModeLoginSize').textContent = '(' + fmtBytesCompact(res.totalLoginOnlyBytes || 0) + ')';
+        document.getElementById('sysModeFullSize').textContent = '(' + fmtBytesCompact(res.totalSizeBytes || 0) + ')';
+
+        sumPills.style.display = 'flex';
+        sumPills.innerHTML =
+          '<span class="pill p-ok">Already Imported (Skip): ' + (res.alreadyExistsCount || 0) + '</span>' +
+          '<span class="pill p-flag">Partial Missing: ' + (res.partialMissingCount || 0) + '</span>' +
+          '<span class="pill">New Folders: ' + (res.newProfilesCount || 0) + '</span>' +
+          '<span class="pill" style="color:#e9d5ff;border-color:rgba(167,139,250,.45)">Missing Accounts to Import: ' + (res.missingSubAccountsCount || 0) + '</span>';
+
+        if ((res.multiAccountCount || 0) > 0) {
+          multiBtn.style.display = 'inline-block';
+          multiBtn.className = 'btn-dark';
+          multiBtn.textContent = 'Multi-Account Only (' + res.multiAccountCount + ')';
+          multiSum.style.display = 'inline';
+          multiSum.textContent = res.multiAccountCount + ' profile(s) contain 2+ Google accounts inside.';
+        }
+
+        sub.textContent = 'Found ' + res.profiles.length + ' profile folder(s) in ' + res.userDataDir + ' — ' + (res.alreadyExistsCount || 0) + ' already exist, ' + ((res.partialMissingCount || 0) + (res.newProfilesCount || 0)) + ' have missing/new accounts.';
+        warn.style.display = res.isLocked ? 'block' : 'none';
+        renderSysChromeCards();
+        copyBtn.disabled = Boolean(res.pendingJob && res.pendingJob.running);
+      } catch (err) {
+        sub.textContent = 'Could not scan source folder: ' + (err.message || err);
+      }
+    }
+
+    document.getElementById('srcSystemChromeBtn').addEventListener('click', () => openSysChromePanel(''));
+    document.getElementById('refreshDrivesBtn').addEventListener('click', async () => {
+      await loadExternalDrives();
+      showToast('Refreshed connected external / USB drives.');
+    });
+    document.getElementById('externalDrivesChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-drive-path]');
+      if (!btn) return;
+      openSysChromePanel(btn.dataset.drivePath || '');
+    });
+    document.getElementById('scanSourceFolderBtn').addEventListener('click', () => {
+      const val = document.getElementById('customSourcePathInput').value.trim();
+      openSysChromePanel(val);
+    });
+    document.getElementById('customSourcePathInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        openSysChromePanel(e.target.value.trim());
+      }
+    });
+    document.getElementById('browseSourceFolderBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('browseSourceFolderBtn');
+      btn.disabled = true;
+      btn.textContent = 'Opening...';
+      try {
+        const res = await api('/api/browse-folder', {});
+        if (res.path) {
+          openSysChromePanel(res.path);
+        } else if (res.fallback) {
+          showToast(res.error || 'Click a detected USB drive above or paste the folder path.', true);
+          document.getElementById('customSourcePathInput').focus();
+        }
+      } catch (err) {
+        showToast(err.message || 'Could not open folder picker — paste path instead.', true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Browse Folder...';
+      }
+    });
+
+    document.getElementById('sysModeLoginOnly').addEventListener('change', renderSysChromeCards);
+    document.getElementById('sysModeFull').addEventListener('change', renderSysChromeCards);
+    document.getElementById('sysSplitSubAccountsToggle').addEventListener('change', renderSysChromeCards);
+    document.getElementById('sysSkipDuplicatesToggle').addEventListener('change', renderSysChromeCards);
+
+    document.getElementById('sysChromeSelectMissingBtn').addEventListener('click', () => {
+      sysChromeSelectedSet = new Set(sysChromeProfilesCache.filter(p => p.importStatus !== 'all_imported').map(itemKeyOf));
+      renderSysChromeCards();
+      showToast('Selected ' + sysChromeSelectedSet.size + ' folder(s) with missing or new accounts (skipped already-imported duplicates).');
+    });
+
+    document.getElementById('sysChromeMultiFilterBtn').addEventListener('click', () => {
+      sysChromeOnlyMulti = !sysChromeOnlyMulti;
+      const btn = document.getElementById('sysChromeMultiFilterBtn');
+      btn.className = sysChromeOnlyMulti ? 'btn-cyan' : 'btn-dark';
+      renderSysChromeCards();
+    });
+
+    document.getElementById('sysChromeList').addEventListener('change', (e) => {
+      const box = e.target.closest('input[data-sys-dir]');
+      if (box) {
+        if (box.checked) sysChromeSelectedSet.add(box.dataset.sysDir);
+        else sysChromeSelectedSet.delete(box.dataset.sysDir);
+        updateSysChromeSelectedTotal();
+      }
+    });
+
+    document.getElementById('sysChromeCloseBtn').addEventListener('click', () => {
+      setActiveSection('profiles');
+    });
+
+    document.getElementById('sysChromeSelectAllBtn').addEventListener('click', () => {
+      const visibleBoxes = Array.from(document.querySelectorAll('#sysChromeList input[data-sys-dir]'));
+      const allChecked = visibleBoxes.length > 0 && visibleBoxes.every(b => b.checked);
+      visibleBoxes.forEach((b) => {
+        b.checked = !allChecked;
+        if (!allChecked) sysChromeSelectedSet.add(b.dataset.sysDir);
+        else sysChromeSelectedSet.delete(b.dataset.sysDir);
+      });
+      document.getElementById('sysChromeSelectAllBtn').textContent = allChecked ? 'Select All' : 'Unselect All';
+      updateSysChromeSelectedTotal();
+    });
+
+    document.getElementById('sysChromeCopyBtn').addEventListener('click', async () => {
+      const chosen = Array.from(sysChromeSelectedSet);
+      if (chosen.length === 0) {
+        showToast('Tick at least one profile folder (with missing or new accounts) to copy.', true);
+        return;
+      }
+      const copyMode = getSysChromeCopyMode();
+      const splitSubAccounts = Boolean(document.getElementById('sysSplitSubAccountsToggle').checked);
+      const skipDuplicates = Boolean(document.getElementById('sysSkipDuplicatesToggle').checked);
+      try {
+        const res = await api('/api/import-system-chrome', {
+          dirNames: chosen,
+          copyMode,
+          splitSubAccounts,
+          skipDuplicates,
+          sourcePath: activeSourcePath
+        });
+        renderSysChromeProgress(res.job);
+        startSysChromePolling();
+        showToast('Started safe ' + (copyMode === 'login_only' ? 'Login-Only ' : '') + 'copy' + (res.skippedDuplicates ? ' (' + res.skippedDuplicates + ' duplicate folder(s) skipped)' : '') + '.');
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    async function runExistingSubAccountScanUi() {
+      const panel = document.getElementById('subAcctScanPanel');
+      const sub = document.getElementById('subAcctScanSub');
+      const body = document.getElementById('subAcctScanBody');
+      const splitAllBtn = document.getElementById('splitAllMissingBtn');
+      panel.style.display = 'block';
+      sub.textContent = 'Scanning ./profiles/profile_1..N for nested or missing sub-accounts...';
+      splitAllBtn.style.display = 'none';
+      body.innerHTML = '';
+      try {
+        const res = await api('/api/subaccounts/scan');
+        const list = res.profiles || [];
+        if (list.length === 0) {
+          sub.textContent = 'Scanned ' + res.scannedProfiles + ' signed-in profile(s) — no unsplit multi-account folders detected.';
+          body.innerHTML = '<div style="padding:12px;font-size:12px;color:#6ee7b7">All scanned profiles appear clean (0 unsplit nested sub-accounts found).</div>';
+          return;
+        }
+        sub.textContent = 'Scanned ' + res.scannedProfiles + ' profile(s): ' + res.unsplitCount + ' profile(s) have ' + res.totalMissingSubAccounts + ' missing sub-account(s) ready to separate into their own slots.';
+        if ((res.totalMissingSubAccounts || 0) > 0) {
+          splitAllBtn.style.display = 'inline-block';
+          splitAllBtn.textContent = 'Separate All Missing (' + res.totalMissingSubAccounts + ')';
+        }
+
+        const rows = list.map((p) => {
+          const acctsHtml = (p.accountDetails || []).map((d) => {
+            const tag = d.isMissing
+              ? '<span class="acct-tag acct-miss">MISSING SLOT</span>'
+              : '<span class="acct-tag acct-ok">Slot #' + d.existingSlots.join(', #') + '</span>';
+            return '<div class="acct-line"><span>' + esc(d.email) + '</span>' + tag + '</div>';
+          }).join('');
+          const statusHtml = p.needsSeparation
+            ? '<span class="status-badge sb-part">' + p.missingAccounts.length + ' Missing Sub-Account(s)</span>'
+            : '<span class="status-badge sb-ok">All Separated (0 Duplicates)</span>';
+          const actionHtml = p.needsSeparation
+            ? '<button type="button" class="btn-cyan" data-action="split-missing-row" data-index="' + p.index + '"' + (p.isOpen ? ' disabled' : '') + ' style="padding:5px 10px;font-size:11px">' + (p.isOpen ? 'Close Profile First' : 'Separate Missing (' + p.missingAccounts.length + ')') + '</button>'
+            : '<span style="font-size:11px;color:#6ee7b7">Up to date</span>';
+          return '<tr>' +
+            '<td><strong>' + esc(p.displayName) + '</strong> <span class="disk-tag">#' + p.index + '</span>' + (p.ownerEmail ? '<div class="disk-tag">' + esc(p.ownerEmail) + '</div>' : '') + '</td>' +
+            '<td>' + acctsHtml + '</td>' +
+            '<td>' + statusHtml + '</td>' +
+            '<td>' + actionHtml + '</td>' +
+          '</tr>';
+        }).join('');
+
+        body.innerHTML = '<table class="chrome-tbl">' +
+          '<thead><tr><th>Profile Folder</th><th>Accounts Found Inside</th><th>Duplicate / Missing Status</th><th>Action</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody>' +
+        '</table>';
+      } catch (err) {
+        sub.textContent = 'Sub-account scan failed: ' + (err.message || err);
+      }
+    }
+
+    document.getElementById('scanSubAcctsBtn').addEventListener('click', runExistingSubAccountScanUi);
+    document.getElementById('rescanSubAcctsBtn').addEventListener('click', runExistingSubAccountScanUi);
+    document.getElementById('closeSubAcctScanBtn').addEventListener('click', () => {
+      document.getElementById('subAcctScanPanel').style.display = 'none';
+    });
+    document.getElementById('splitAllMissingBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('splitAllMissingBtn');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/subaccounts/split-missing', {});
+        showToast('Separated ' + res.createdCount + ' missing sub-account(s) into new profile slots (0 duplicates created)!' + (res.skippedOpen && res.skippedOpen.length ? ' Skipped open profile(s): ' + res.skippedOpen.join(', ') : ''));
+        await load();
+        await runExistingSubAccountScanUi();
+      } catch (err) { showToast(err.message, true); } finally { btn.disabled = false; }
+    });
+    document.getElementById('subAcctScanBody').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-action="split-missing-row"]');
+      if (!btn) return;
+      const idx = Number(btn.dataset.index);
+      btn.disabled = true;
+      try {
+        const res = await api('/api/subaccounts/split-missing', { profileIndices: [idx] });
+        showToast('Separated ' + res.createdCount + ' missing sub-account(s) from Profile ' + idx + ' into their own profile slots!');
+        await load();
+        await runExistingSubAccountScanUi();
+      } catch (err) { showToast(err.message, true); btn.disabled = false; }
+    });
+
+    async function resumeSysChromeImport() {
+      try {
+        const res = await api('/api/import-system-chrome', { resume: true });
+        renderSysChromeProgress(res.job);
+        startSysChromePolling();
+        showToast('Resuming right where you stopped — already-copied files are skipped automatically!');
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    document.getElementById('sysChromeResumeBtn').addEventListener('click', resumeSysChromeImport);
+    document.getElementById('sysChromeResumeInlineBtn').addEventListener('click', resumeSysChromeImport);
+
+    document.getElementById('sysChromeCancelBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/import-system-chrome/cancel', {});
+        showToast('Pausing copy safely — you can resume right where you stopped anytime.');
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    async function discardSysChromeJob() {
+      try {
+        await api('/api/import-system-chrome/discard', {});
+        document.getElementById('sysChromeProgressBox').style.display = 'none';
+        document.getElementById('sysChromeResumeBanner').style.display = 'none';
+        document.getElementById('sysChromeCopyBtn').disabled = sysChromeProfilesCache.length === 0;
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    document.getElementById('sysChromeDiscardBtn').addEventListener('click', discardSysChromeJob);
+    document.getElementById('sysChromeDismissJobBtn').addEventListener('click', discardSysChromeJob);
+
+    setTimeout(checkPendingSysChromeImportOnLoad, 400);
+
+    let launchPollTimer = null;
+
+    function updateGridPreviewHint() {
+      const hint = document.getElementById('gridPreviewHint');
+      if (!hint) return;
+      const layout = document.getElementById('tileLayoutSelect').value || 'auto';
+      const sw = Math.max(800, Number(document.getElementById('screenWInput').value) || 1920);
+      const sh = Math.max(600, Number(document.getElementById('screenHInput').value) || 1080);
+      const cw = Number(document.getElementById('tileCustomWInput').value) || 0;
+      const ch = Number(document.getElementById('tileCustomHInput').value) || 0;
+      if (cw > 0) {
+        const fitCols = Math.max(1, Math.floor((sw - 8) / (cw + 3)));
+        const fitRows = ch > 0 ? Math.max(1, Math.floor((sh - 64) / (ch + 3))) : 4;
+        hint.textContent = 'Custom Android size ' + cw + '×' + (ch || 'auto') + 'px fits ' + fitCols + ' across × ' + fitRows + ' rows = ' + (fitCols * fitRows) + ' screens per monitor.';
+        return;
+      }
+      const ex = layout.match(/^([0-9]+)x([0-9]+)$/);
+      if (ex) {
+        const cols = Number(ex[1]) || 1;
+        const rows = Number(ex[2]) || 1;
+        const w = Math.floor((sw - 8 - (cols - 1) * 3) / cols);
+        const h = Math.floor((sh - 64 - (rows - 1) * 3) / rows);
+        hint.textContent = layout + ' Grid fits up to ' + (cols * rows) + ' windows on ' + sw + '×' + sh + ' (~' + w + '×' + h + 'px per Android window).';
+        return;
+      }
+      if (layout === 'off') {
+        hint.textContent = 'Window Grid is turned Off — Chrome opens windows at default size.';
+        return;
+      }
+      hint.textContent = 'Auto Phone-Farm Fit arranges any count (2, 20, 50, or 100 screens) side-by-side in portrait ratio to fit ' + sw + '×' + sh + '.';
+    }
+
+    function renderLaunchQueueBanner(job) {
+      const ban = document.getElementById('launchQueueBanner');
+      const startBtn = document.getElementById('launchAllBtn');
+      if (!ban) return;
+      if (!job || !job.exists || !job.running) {
+        ban.style.display = 'none';
+        if (startBtn) startBtn.disabled = false;
+        if (launchPollTimer) { clearInterval(launchPollTimer); launchPollTimer = null; }
+        return;
+      }
+      ban.style.display = 'flex';
+      if (startBtn) startBtn.disabled = true;
+      const doneN = Math.min(job.total, (job.completed || 0) + (job.completed < job.total ? 1 : 0));
+      const modeTag = job.viewModeOverride ? (job.viewModeOverride.toUpperCase() + ' grid') : 'grid';
+      document.getElementById('launchQueueText').textContent =
+        'Opening profile ' + doneN + ' of ' + job.total + ' (' + (job.currentName || ('Profile ' + job.currentIndex)) + ') into ' + modeTag + (job.cols ? ' (' + job.cols + '×' + job.rows + ')' : '') + '...';
+      document.getElementById('launchQueueSub').textContent =
+        'Opened: ' + (job.launched || 0) + ' · Interval: ' + (job.staggerDelaySec || 0) + 's between each profile window';
+    }
+
+    function startLaunchQueuePolling() {
+      if (launchPollTimer) return;
+      launchPollTimer = setInterval(async () => {
+        try {
+          const snap = await api('/api/launch-status');
+          renderLaunchQueueBanner(snap);
+          if (!snap.running) {
+            clearInterval(launchPollTimer);
+            launchPollTimer = null;
+            await load();
+            if (snap.status === 'done') {
+              showToast('Finished opening ' + snap.launched + ' profile(s) in your grid!');
+            } else if (snap.status === 'stopped') {
+              showToast('Stopped launch queue (' + snap.launched + ' of ' + snap.total + ' opened).');
+            }
+          }
+        } catch {}
+      }, 500);
+    }
+
+    function getLaunchLinksPayload() {
+      const singleUrl = document.getElementById('urlInput').value.trim();
+      const multiRaw = document.getElementById('multiUrlInput').value || '';
+      const multiUrls = multiRaw.split(/\\\\r?\\\\n/).map(s => s.trim()).filter(Boolean);
+      const countRaw = document.getElementById('launchCountInput').value.trim();
+      const limitCount = countRaw ? Math.max(1, Math.min(500, Number(countRaw) || 0)) : 0;
+      const staggerDelaySec = Math.max(0, Math.min(30, Number(document.getElementById('staggerDelayInput').value)));
+      const viewModeOverride = document.getElementById('launchViewOverride').value || '';
+      const tileLayout = document.getElementById('launchTilePreset').value || 'auto';
+      const scope = document.getElementById('launchScopeSelect').value || 'signed_in';
+      return { singleUrl, multiUrls, limitCount, staggerDelaySec: Number.isFinite(staggerDelaySec) ? staggerDelaySec : 3, viewModeOverride, tileLayout, scope };
+    }
+
+    async function triggerStaggeredLaunch(customUrlOverride, customCountOverride, customDelayOverride) {
+      try {
+        const cfg = getLaunchLinksPayload();
+        const useUrl = customUrlOverride !== undefined ? String(customUrlOverride).trim() : cfg.singleUrl;
+        const useCount = customCountOverride !== undefined ? customCountOverride : cfg.limitCount;
+        const useDelay = customDelayOverride !== undefined ? customDelayOverride : cfg.staggerDelaySec;
+        if (!useUrl && cfg.multiUrls.length === 0) {
+          showToast('Paste a YouTube link or search keyword first.', true);
+          return;
+        }
+        if (useUrl) {
+          document.getElementById('urlInput').value = useUrl;
+          await api('/api/config', { videoUrl: useUrl, staggerDelaySec: useDelay, launchViewOverride: cfg.viewModeOverride, tileLayout: cfg.tileLayout });
+        }
+        const payload = {
+          videoUrl: useUrl,
+          searchEngine: document.getElementById('searchEngineSelect').value,
+          staggerDelaySec: useDelay,
+          viewModeOverride: cfg.viewModeOverride,
+          tileLayout: cfg.tileLayout,
+          includeAllClosed: cfg.scope === 'all_closed'
+        };
+        if (cfg.multiUrls.length > 0 && customUrlOverride === undefined) payload.videoUrls = cfg.multiUrls;
+        if (useCount > 0) payload.limitCount = useCount;
+        const data = await api('/api/launch-signed-in', payload);
+        if (data.job) {
+          renderLaunchQueueBanner(data.job);
+          startLaunchQueuePolling();
+        }
+        showToast('Starting ' + data.queued + ' profile(s) one-by-one every ' + useDelay + 's' + (cfg.viewModeOverride ? ' (' + cfg.viewModeOverride.toUpperCase() + ' Phone Grid)' : '') + '!');
         await load();
       } catch (e) { showToast(e.message, true); }
+    }
+
+    function updateSelectionUi() {
+      const count = selectedProfiles.size;
+      const launchSelBtn = document.getElementById('launchSelectedBtn');
+      const clearSelBtn = document.getElementById('clearSelectedBtn');
+      const hint = document.getElementById('selectedHintLabel');
+      launchSelBtn.style.display = count > 0 ? 'inline-block' : 'none';
+      clearSelBtn.style.display = count > 0 ? 'inline-block' : 'none';
+      launchSelBtn.textContent = 'Launch Selected (' + count + ')';
+      hint.textContent = count > 0
+        ? count + ' profile(s) selected — click Launch Selected to open only these.'
+        : 'Tick checkboxes on cards to open exact profiles (e.g. 20 of 50)';
+    }
+
+    document.getElementById('toggleMultiUrlBtn').addEventListener('click', () => {
+      const wrap = document.getElementById('multiUrlWrap');
+      const btn = document.getElementById('toggleMultiUrlBtn');
+      const open = wrap.style.display === 'none';
+      wrap.style.display = open ? 'block' : 'none';
+      btn.textContent = open ? 'Hide Multi-Links' : 'Multi-Links';
+    });
+
+    document.querySelectorAll('button[data-qty]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.getElementById('launchCountInput').value = btn.dataset.qty || '';
+      });
+    });
+
+    document.getElementById('openGridResizeBtn').addEventListener('click', () => {
+      setActiveSection('grid');
+    });
+
+    document.getElementById('launchViewOverride').addEventListener('change', async (e) => {
+      try {
+        await api('/api/config', { launchViewOverride: e.target.value });
+      } catch {}
+    });
+
+    document.getElementById('launchTilePreset').addEventListener('change', async (e) => {
+      const val = e.target.value;
+      document.getElementById('tileLayoutSelect').value = val;
+      updateGridPreviewHint();
+      try {
+        await api('/api/config', { tileLayout: val });
+        showToast('Grid layout set to ' + val + '.');
+      } catch {}
+    });
+
+    document.getElementById('staggerDelayInput').addEventListener('change', async (e) => {
+      const sec = Math.max(0, Math.min(30, Number(e.target.value) || 0));
+      document.getElementById('gridStaggerDelayInput').value = sec;
+      document.getElementById('toolsStaggerInput').value = sec;
+      try { await api('/api/config', { staggerDelaySec: sec }); } catch {}
+    });
+
+    document.getElementById('quickSaveUrlBtn').addEventListener('click', async () => {
+      const url = document.getElementById('urlInput').value.trim();
+      const lowUrl = url.toLowerCase();
+      if (!url || (!lowUrl.startsWith('http://') && !lowUrl.startsWith('https://'))) {
+        showToast('Paste a valid http:// or https:// link first.', true);
+        return;
+      }
+      let autoLabel = 'Saved Link';
+      try {
+        const host = new URL(url).hostname;
+        autoLabel = (host.startsWith('www.') ? host.slice(4) : host) + ' Link';
+      } catch {}
+      try {
+        await api('/api/links/save', { label: autoLabel, url });
+        showToast('Saved link into Launch Links & Presets!');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('stopLaunchQueueBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/launch-stop', {});
+        showToast('Stopping launch queue cleanly...');
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('searchEngineSelect').addEventListener('change', async (e) => {
+      try {
+        await api('/api/config', { searchEngine: e.target.value });
+        showToast('Search engine set to ' + e.target.options[e.target.selectedIndex].text.replace('Search: ', '') + ' for keyword launches.');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('launchAllBtn').addEventListener('click', () => triggerStaggeredLaunch());
+
+    document.getElementById('toolsLaunchBtn').addEventListener('click', () => {
+      const u = document.getElementById('toolsLaunchUrlInput').value.trim();
+      const c = Math.max(1, Math.min(500, Number(document.getElementById('toolsLaunchCountInput').value) || 0));
+      const d = Math.max(0, Math.min(30, Number(document.getElementById('toolsStaggerInput').value)));
+      document.getElementById('launchCountInput').value = c || '';
+      document.getElementById('staggerDelayInput').value = Number.isFinite(d) ? d : 3;
+      triggerStaggeredLaunch(u, c, Number.isFinite(d) ? d : 3);
     });
 
     function fmtMb(bytes) {
       return ((Number(bytes) || 0) / (1024 * 1024)).toFixed(1) + ' MB';
     }
+
+    document.getElementById('dashViewDesktopBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/config', { defaultViewMode: 'desktop' });
+        showToast('Switched default view to Desktop.');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('dashViewAndroidBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/config', { defaultViewMode: 'android' });
+        showToast('Switched default view to Android Phone View.');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
 
     document.getElementById('defaultViewMode').addEventListener('change', async (e) => {
       try {
@@ -2539,17 +6493,154 @@ function renderDashboardHtml() {
     document.getElementById('clearAllCacheBtn').addEventListener('click', async () => {
       try {
         const res = await api('/api/clear-cache', { all: true });
-        showToast('Cleared ' + fmtMb(res.freedBytes) + ' of cache across ' + res.clearedProfiles + ' closed profile(s)' + (res.skippedOpen ? ' (' + res.skippedOpen + ' open skipped)' : '') + ' — all logins kept safe!');
+        showToast('Cleared ' + fmtMb(res.freedBytes) + ' of cache across ' + res.clearedProfiles + ' closed profile(s)' + (res.skippedOpen ? ' (' + res.skippedOpen + ' open skipped)' : '') + ' — all logins across YouTube & other sites stayed safe!');
         await load();
       } catch (err) { showToast(err.message, true); }
     });
 
+    // Safe Profile Bloat & Cache Cleanup Utility UI
+    async function runCleanupScanUi() {
+      const sub = document.getElementById('cleanupSubtitle');
+      const list = document.getElementById('cleanupProfileList');
+      sub.textContent = 'Scanning all ./profiles/ folders for cache & extension bloat...';
+      try {
+        const res = await api('/api/cleanup/scan');
+        document.getElementById('cleanupTotSize').textContent = fmtBytesCompact(res.totalBytes || 0);
+        document.getElementById('cleanupCacheSize').textContent = fmtBytesCompact(res.cacheBytes || 0);
+        document.getElementById('cleanupBloatSize').textContent = fmtBytesCompact((res.extensionBloatBytes || 0) + (res.otherBloatBytes || 0));
+        document.getElementById('cleanupIdbSize').textContent = fmtBytesCompact(res.indexedDbBytes || 0);
+        document.getElementById('autoCleanOnExitToggle').checked = Boolean(res.autoCleanCacheOnExit);
+        sub.textContent = 'Reclaimable right now: ' + fmtBytesCompact(res.reclaimSafeBytes || 0) + ' cache · ' + fmtBytesCompact(res.reclaimBloatBytes || 0) + ' including extensions & bloat (all logins preserved).';
+        const items = res.profiles || [];
+        if (items.length === 0) {
+          list.innerHTML = '<div style="font-size:12px;color:#94a3b8;grid-column:1/-1;padding:10px">No profile data found yet.</div>';
+          return;
+        }
+        list.innerHTML = items.map((p) => {
+          const extOther = (p.extensionBloatBytes || 0) + (p.otherBloatBytes || 0);
+          return '<div style="background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font-size:11px">' +
+            '<div class="row" style="justify-content:space-between;margin-bottom:4px">' +
+              '<strong>' + esc(p.displayName) + (p.isOpen ? ' <span class="px-tag" style="color:#67e8f9">OPEN</span>' : '') + '</strong>' +
+              '<span class="mono" style="font-size:10px;font-weight:800">' + fmtBytesCompact(p.totalBytes) + '</span>' +
+            '</div>' +
+            (p.email ? '<div style="color:#6ee7b7;font-size:10px;margin-bottom:3px;word-break:break-all">' + esc(p.email) + '</div>' : '') +
+            '<div class="disk-tag">Cache: ' + fmtBytesCompact(p.cacheBytes) + ' · Ext/Bloat: ' + fmtBytesCompact(extOther) + (p.indexedDbBytes ? ' · IDB: ' + fmtBytesCompact(p.indexedDbBytes) : '') + '</div>' +
+          '</div>';
+        }).join('');
+      } catch (err) {
+        sub.textContent = 'Scan failed: ' + (err.message || err);
+      }
+    }
+
+    document.getElementById('cleanupCloseBtn').addEventListener('click', () => {
+      setActiveSection('profiles');
+    });
+
+    document.getElementById('cleanupScanBtn').addEventListener('click', runCleanupScanUi);
+
+    document.getElementById('autoCleanOnExitToggle').addEventListener('change', async (e) => {
+      try {
+        await api('/api/config', { autoCleanCacheOnExit: Boolean(e.target.checked) });
+        showToast(e.target.checked
+          ? 'Auto-clean enabled: closing any profile will remove temporary cache only and keep every site login intact.'
+          : 'Auto-clean on exit turned off.');
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('cleanupCacheOnlyBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('cleanupCacheOnlyBtn');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/cleanup/run', { mode: 'cache_only', includeIndexedDb: false });
+        showToast('Cleaned ' + fmtBytesCompact(res.freedBytes) + ' of safe cache across ' + res.cleanedProfiles + ' profile(s) — all logins across every website preserved!');
+        await runCleanupScanUi();
+        await load();
+      } catch (err) { showToast(err.message, true); } finally { btn.disabled = false; }
+    });
+
+    document.getElementById('cleanupStripBloatBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('cleanupStripBloatBtn');
+      btn.disabled = true;
+      try {
+        const includeIndexedDb = Boolean(document.getElementById('cleanupIncludeIdbToggle').checked);
+        const res = await api('/api/cleanup/run', { mode: 'strip_bloat', includeIndexedDb });
+        showToast('Stripped ' + fmtBytesCompact(res.freedBytes) + ' of extension/cache bloat across ' + res.cleanedProfiles + ' profile(s) — cookies & logins kept safe!');
+        await runCleanupScanUi();
+        await load();
+      } catch (err) { showToast(err.message, true); } finally { btn.disabled = false; }
+    });
+
     document.getElementById('closeAllBtn').addEventListener('click', async () => {
       try {
-        const res = await api('/api/close-all', {});
-        showToast('Closed ' + res.closed + ' open Chrome window(s). All logins remain saved.');
+        const res = await api('/api/close-all', { mode: 'sequential', delayMs: 400 });
+        showToast('Closed ' + res.closed + ' open Chrome window(s) one-by-one. All logins remain saved.');
         await load();
       } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('masterLaunchSelectedBtn').addEventListener('click', () => {
+      triggerStaggeredLaunch();
+    });
+
+    document.getElementById('masterCloseAllSeqBtn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/close-all', { mode: 'sequential', delayMs: 400 });
+        showToast('Closed ' + res.closed + ' open Chrome window(s) one-by-one. All logins safe!');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('masterCloseAllInstantBtn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/close-all', { mode: 'simultaneous' });
+        showToast('Stopped ' + res.closed + ' open Chrome window(s) immediately.');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('masterPauseAllBtn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/profile/media-control', { index: 'all', action: 'pause' });
+        showToast('Paused video across ' + res.controlled + ' open browser window(s)!');
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('masterPlayAllBtn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/profile/media-control', { index: 'all', action: 'play' });
+        showToast('Resumed/playing video across ' + res.controlled + ' open browser window(s)!');
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('masterClearCacheLiveBtn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/clear-cache', { all: true });
+        showToast('Cleared ' + fmtMb(res.freedBytes) + ' of live temporary cache across ' + res.clearedProfiles + ' profile(s) while playing — all logins safe!');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('testPamPamBtn').addEventListener('click', () => {
+      playPamPamAlert();
+      showToast('Played "pam-pam" warning alert sound!');
+    });
+
+    document.getElementById('stopLeakingNowBtn').addEventListener('click', async (e) => {
+      const idx = Number(e.currentTarget.dataset.index);
+      if (idx > 0) {
+        try {
+          await api('/api/profile/stop', { index: idx });
+          showToast('Stopped leaking Profile ' + idx + ' window immediately.');
+          await load();
+        } catch (err) { showToast(err.message, true); }
+      }
+    });
+
+    document.getElementById('dismissLeakWarningBtn').addEventListener('click', () => {
+      const idx = Number(document.getElementById('stopLeakingNowBtn').dataset.index);
+      if (idx > 0) dismissedLeakProfiles.add(idx);
+      document.getElementById('leakAlertBanner').style.display = 'none';
+      showToast('Dismissed alert banner. Blinking warning will remain on Profile card.');
     });
 
     document.getElementById('toggleImportBtn').addEventListener('click', () => {
@@ -2801,10 +6892,14 @@ function renderDashboardHtml() {
         if (action === 'launch') {
           const mode = btn.dataset.mode;
           const url = document.getElementById('urlInput').value.trim();
-          await api('/api/launch', { index, mode, videoUrl: url });
-          showToast(mode === 'signin'
-            ? 'Opened Profile ' + index + ' for sign-in through its assigned proxy. Close the window when done.'
-            : 'Opened Profile ' + index + ' to your video through its assigned proxy.');
+          const res = await api('/api/launch', { index, mode, videoUrl: url });
+          if (!res.proxied) {
+            showToast('Opened Profile ' + index + ' DIRECT (no proxy assigned in ./proxies.json — add proxies in Sidebar → Proxies).', true);
+          } else {
+            const locStr = res.location && res.location.ok ? (' [' + formatLocation(res.location) + ']') : '';
+            const modeLabel = mode === 'test_ip' ? 'IP & WebRTC Leak Test' : mode === 'signin' ? 'Sign In' : 'Watch';
+            showToast('Opened Profile ' + index + ' (' + modeLabel + ') via ' + (res.proxyLabel || 'proxy') + locStr + ' — WebRTC/DNS/QUIC locked!');
+          }
           await load();
         } else if (action === 'set-status') {
           await api('/api/profile-status', { index, status: btn.dataset.status });
@@ -2823,15 +6918,32 @@ function renderDashboardHtml() {
             ? 'Profile ' + index + ': ' + formatLocation(res) + ytPart
             : 'Profile ' + index + ' check failed: ' + res.error, !res.ok);
           await load();
+        } else if (action === 'stop-profile') {
+          btn.disabled = true;
+          btn.textContent = 'Stopping...';
+          const res = await api('/api/profile/stop', { index });
+          showToast('Stopped browser window for Profile ' + index + '.');
+          await load();
+        } else if (action === 'pause-profile') {
+          await api('/api/profile/media-control', { index, action: 'pause' });
+          showToast('Sent pause video command to Profile ' + index + '.');
+        } else if (action === 'play-profile') {
+          await api('/api/profile/media-control', { index, action: 'play' });
+          showToast('Sent play/resume video command to Profile ' + index + '.');
         } else if (action === 'swap-proxy') {
           const res = await api('/api/profile-proxy-swap', { index });
           showToast('Swapped Profile ' + index + ' to ' + res.label + (res.note ? ' — ' + res.note : ''));
           await load();
         } else if (action === 'clear-cache') {
           const res = await api('/api/clear-cache', { index });
-          showToast(res.skippedOpen
-            ? 'Close Profile ' + index + ' first to clear its temporary cache.'
-            : 'Cleared ' + fmtMb(res.freedBytes) + ' of cache on Profile ' + index + ' — login kept safe!', Boolean(res.skippedOpen));
+          const liveTxt = res.wasLive ? ' (live while playing)' : '';
+          showToast('Cleared ' + fmtMb(res.freedBytes) + ' of temporary cache on Profile ' + index + liveTxt + ' — all logins 100% safe!');
+          await load();
+        } else if (action === 'split-accounts') {
+          btn.disabled = true;
+          btn.textContent = 'Splitting...';
+          const res = await api('/api/split-profile-accounts', { index });
+          showToast('Split Profile ' + index + ' into ' + res.totalAccounts + ' separate dashboard profiles!');
           await load();
         } else if (action === 'edit-meta') {
           if (editingProfiles.has(index)) editingProfiles.delete(index);
@@ -2859,6 +6971,16 @@ function renderDashboardHtml() {
     });
 
     document.getElementById('grid').addEventListener('change', async (e) => {
+      const pickChk = e.target.closest('input[data-action="select-profile"]');
+      if (pickChk) {
+        const index = Number(pickChk.dataset.index);
+        if (pickChk.checked) selectedProfiles.add(index);
+        else selectedProfiles.delete(index);
+        const card = pickChk.closest('.card');
+        if (card) card.classList.toggle('selected', pickChk.checked);
+        updateSelectionUi();
+        return;
+      }
       const proxySel = e.target.closest('select[data-action="assign-proxy"]');
       if (proxySel) {
         const index = Number(proxySel.dataset.index);
@@ -2882,10 +7004,7 @@ function renderDashboardHtml() {
       }
     });
 
-    // Saved Links & Snippets Drawer
-    document.getElementById('toggleToolsBtn').addEventListener('click', () => {
-      document.getElementById('toolsDrawer').classList.toggle('open');
-    });
+    // Saved Links & Snippets Section
 
     document.getElementById('savedLinksSelect').addEventListener('change', (e) => {
       if (!e.target.value) return;
@@ -2922,8 +7041,16 @@ function renderDashboardHtml() {
       if (!btn) return;
       const action = btn.dataset.action;
       try {
-        if (action === 'use-link') {
+        if (action === 'launch-link') {
+          const url = btn.dataset.url || '';
+          const c = Math.max(1, Math.min(500, Number(document.getElementById('toolsLaunchCountInput').value) || 0));
+          const d = Math.max(0, Math.min(30, Number(document.getElementById('toolsStaggerInput').value)));
+          document.getElementById('toolsLaunchUrlInput').value = url;
+          document.getElementById('launchCountInput').value = c || '';
+          triggerStaggeredLaunch(url, c, Number.isFinite(d) ? d : 3);
+        } else if (action === 'use-link') {
           document.getElementById('urlInput').value = btn.dataset.url;
+          document.getElementById('toolsLaunchUrlInput').value = btn.dataset.url;
           showToast('Loaded saved link into the launch box.');
         } else if (action === 'del-link') {
           await api('/api/links/delete', { id: btn.dataset.id });
@@ -2950,17 +7077,51 @@ function renderDashboardHtml() {
       } catch (err) { showToast(err.message, true); }
     });
 
-    // Window Tiling & Batch Wave Settings
+    // Window Tiling, Android Resize & Batch Delay Settings
+    ['tileLayoutSelect', 'tileCustomWInput', 'tileCustomHInput', 'screenWInput', 'screenHInput'].forEach((elId) => {
+      document.getElementById(elId).addEventListener('input', updateGridPreviewHint);
+    });
+
+    document.getElementById('setAllAndroidBtn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/profiles/bulk-view', { viewMode: 'android' });
+        document.getElementById('defaultViewMode').value = 'android';
+        document.getElementById('launchViewOverride').value = 'android';
+        showToast('Switched default + all ' + res.updated + ' profiles to Android Phone Farm mode!');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
+    document.getElementById('resetTileSizeBtn').addEventListener('click', async () => {
+      document.getElementById('tileCustomWInput').value = 0;
+      document.getElementById('tileCustomHInput').value = 0;
+      document.getElementById('mobileScaleInput').value = 0;
+      document.getElementById('tileLayoutSelect').value = 'auto';
+      updateGridPreviewHint();
+      try {
+        await api('/api/config', { tileCustomW: 0, tileCustomH: 0, mobileScaleFactor: 0, tileLayout: 'auto' });
+        showToast('Reset Android window size & scale to Auto-Fit.');
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
     document.getElementById('saveLayoutBtn').addEventListener('click', async () => {
       try {
+        const stg = Math.max(0, Math.min(30, Number(document.getElementById('gridStaggerDelayInput').value)));
         await api('/api/config', {
           tileLayout: document.getElementById('tileLayoutSelect').value,
+          tileCompactApp: Boolean(document.getElementById('tileCompactAppToggle').checked),
+          tileCustomW: Number(document.getElementById('tileCustomWInput').value) || 0,
+          tileCustomH: Number(document.getElementById('tileCustomHInput').value) || 0,
+          mobileScaleFactor: Number(document.getElementById('mobileScaleInput').value) || 0,
           screenWidth: Number(document.getElementById('screenWInput').value) || 1920,
           screenHeight: Number(document.getElementById('screenHInput').value) || 1080,
           batchSize: Number(document.getElementById('batchSizeInput').value) || 5,
-          batchDelaySec: Number(document.getElementById('batchDelayInput').value) || 0
+          batchDelaySec: Number(document.getElementById('batchDelayInput').value) || 0,
+          staggerDelaySec: Number.isFinite(stg) ? stg : 3
         });
-        showToast('Saved window grid & batch launch settings.');
+        updateGridPreviewHint();
+        showToast('Saved Android grid, resize & open delay settings.');
         await load();
       } catch (err) { showToast(err.message, true); }
     });
@@ -3024,12 +7185,98 @@ function renderDashboardHtml() {
       }
     });
 
+    function getFilteredProfilesForSelection() {
+      if (!latestState) return [];
+      const q = profileSearchText.trim().toLowerCase();
+      return latestState.profiles.filter((p) => {
+        if (profileFilterStatus === 'signed_in' && p.status !== 'signed_in') return false;
+        if (profileFilterStatus === 'multi_account' && !(p.accountCount > 1)) return false;
+        if (profileFilterStatus === 'open' && !p.isOpen) return false;
+        if (profileFilterStatus === 'dead_proxy' && !p.isDeadProxy) return false;
+        if (profileFilterStatus === 'mobile' && p.effectiveViewMode === 'desktop') return false;
+        if (profileFilterGroup && p.group !== profileFilterGroup) return false;
+        if (q) {
+          const hay = [
+            p.name, p.customName, p.displayName, p.email, (p.accounts || []).join(' '), p.group, p.note,
+            p.proxy ? (p.proxy.scheme + ' ' + p.proxy.host + ':' + p.proxy.port) : 'direct',
+            p.location ? (p.location.country || '') + ' ' + (p.location.countryCode || '') + ' ' + (p.location.city || '') + ' ' + (p.location.ip || '') : '',
+            p.effectiveViewMode
+          ].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    document.getElementById('selectFirstNBtn').addEventListener('click', () => {
+      const list = getFilteredProfilesForSelection().filter(p => !p.isOpen);
+      const countRaw = document.getElementById('launchCountInput').value.trim();
+      const n = countRaw ? Math.max(1, Math.min(500, Number(countRaw) || 20)) : Math.min(20, list.length);
+      selectedProfiles.clear();
+      list.slice(0, n).forEach(p => selectedProfiles.add(p.index));
+      updateSelectionUi();
+      if (latestState) renderGrid(latestState);
+      showToast('Selected the first ' + selectedProfiles.size + ' closed visible profile(s).');
+    });
+
+    document.getElementById('selectVisibleBtn').addEventListener('click', () => {
+      const list = getFilteredProfilesForSelection().filter(p => !p.isOpen);
+      list.forEach(p => selectedProfiles.add(p.index));
+      updateSelectionUi();
+      if (latestState) renderGrid(latestState);
+      showToast('Selected ' + selectedProfiles.size + ' closed profile(s).');
+    });
+
+    document.getElementById('clearSelectedBtn').addEventListener('click', () => {
+      selectedProfiles.clear();
+      updateSelectionUi();
+      if (latestState) renderGrid(latestState);
+    });
+
+    document.getElementById('launchSelectedBtn').addEventListener('click', async () => {
+      if (selectedProfiles.size === 0) return;
+      try {
+        const cfg = getLaunchLinksPayload();
+        if (cfg.singleUrl) await api('/api/config', { videoUrl: cfg.singleUrl });
+        const payload = {
+          profileIndices: Array.from(selectedProfiles),
+          videoUrl: cfg.singleUrl,
+          staggerDelaySec: cfg.staggerDelaySec,
+          viewModeOverride: cfg.viewModeOverride,
+          tileLayout: cfg.tileLayout
+        };
+        if (cfg.multiUrls.length > 0) payload.videoUrls = cfg.multiUrls;
+        const res = await api('/api/launch-signed-in', payload);
+        if (res.job) {
+          renderLaunchQueueBanner(res.job);
+          startLaunchQueuePolling();
+        }
+        showToast('Opening ' + (res.queued || res.launched) + ' selected profile(s) sequentially...');
+        selectedProfiles.clear();
+        updateSelectionUi();
+        await load();
+      } catch (err) { showToast(err.message, true); }
+    });
+
     document.getElementById('launchGroupBtn').addEventListener('click', async () => {
       if (!profileFilterGroup) return;
       try {
-        const url = document.getElementById('urlInput').value.trim();
-        const res = await api('/api/launch-signed-in', { group: profileFilterGroup, videoUrl: url });
-        showToast('Launched ' + res.launched + ' profile(s) in group "' + profileFilterGroup + '".');
+        const cfg = getLaunchLinksPayload();
+        const payload = {
+          group: profileFilterGroup,
+          videoUrl: cfg.singleUrl,
+          staggerDelaySec: cfg.staggerDelaySec,
+          viewModeOverride: cfg.viewModeOverride,
+          tileLayout: cfg.tileLayout
+        };
+        if (cfg.multiUrls.length > 0) payload.videoUrls = cfg.multiUrls;
+        if (cfg.limitCount > 0) payload.limitCount = cfg.limitCount;
+        const res = await api('/api/launch-signed-in', payload);
+        if (res.job) {
+          renderLaunchQueueBanner(res.job);
+          startLaunchQueuePolling();
+        }
+        showToast('Opening ' + (res.queued || res.launched) + ' profile(s) in group "' + profileFilterGroup + '" sequentially...');
         await load();
       } catch (err) { showToast(err.message, true); }
     });
@@ -3064,6 +7311,7 @@ function renderDashboardHtml() {
     document.getElementById('checkActiveProxiesBtn').addEventListener('click', runCheckActiveProxies);
     document.getElementById('recheckActiveBannerBtn').addEventListener('click', runCheckActiveProxies);
     document.getElementById('showDeadProfilesBtn').addEventListener('click', () => {
+      setActiveSection('profiles');
       profileFilterStatus = 'dead_proxy';
       document.querySelectorAll('button[data-pfilter]').forEach(b => b.classList.toggle('active', b.dataset.pfilter === 'dead_proxy'));
       if (latestState) renderGrid(latestState);
@@ -3138,7 +7386,7 @@ if (openArg) {
       const body = await readJsonBody(req);
       const state = loadState();
       if (body.profileCount !== undefined) {
-        state.profileCount = Math.max(1, Math.min(50, Number(body.profileCount) || 10));
+        state.profileCount = Math.max(1, Math.min(500, Number(body.profileCount) || 10));
         writePerProfileLauncherFiles(state.profileCount);
       }
       if (typeof body.videoUrl === 'string') {
@@ -3146,6 +7394,9 @@ if (openArg) {
       }
       if (['desktop', 'android', 'iphone'].includes(body.defaultViewMode)) {
         state.defaultViewMode = body.defaultViewMode;
+      }
+      if (typeof body.launchViewOverride === 'string' && ['', 'desktop', 'android', 'iphone'].includes(body.launchViewOverride)) {
+        state.launchViewOverride = body.launchViewOverride;
       }
       if (VALID_FILTER_MODES.includes(body.proxyFilterMode)) {
         state.proxyFilterMode = body.proxyFilterMode;
@@ -3159,6 +7410,27 @@ if (openArg) {
       if (VALID_TILE_LAYOUTS.includes(body.tileLayout)) {
         state.tileLayout = body.tileLayout;
       }
+      if (typeof body.tileCompactApp === 'boolean') {
+        state.tileCompactApp = body.tileCompactApp;
+      }
+      if (body.tileCustomW !== undefined) {
+        const cw = Number(body.tileCustomW) || 0;
+        state.tileCustomW = cw > 0 ? Math.max(60, Math.min(1200, Math.round(cw))) : 0;
+      }
+      if (body.tileCustomH !== undefined) {
+        const ch = Number(body.tileCustomH) || 0;
+        state.tileCustomH = ch > 0 ? Math.max(80, Math.min(1400, Math.round(ch))) : 0;
+      }
+      if (body.mobileScaleFactor !== undefined) {
+        const sc = Number(body.mobileScaleFactor) || 0;
+        state.mobileScaleFactor = sc > 0 ? Math.max(0.2, Math.min(1.5, sc)) : 0;
+      }
+      if (typeof body.autoCleanCacheOnExit === 'boolean') {
+        state.autoCleanCacheOnExit = body.autoCleanCacheOnExit;
+      }
+      if (VALID_SEARCH_ENGINES.includes(body.searchEngine)) {
+        state.searchEngine = body.searchEngine;
+      }
       if (body.screenWidth !== undefined) {
         state.screenWidth = Math.max(800, Math.min(7680, Number(body.screenWidth) || 1920));
       }
@@ -3171,8 +7443,26 @@ if (openArg) {
       if (body.batchDelaySec !== undefined) {
         state.batchDelaySec = Math.max(0, Math.min(30, Number(body.batchDelaySec) || 0));
       }
+      if (body.staggerDelaySec !== undefined) {
+        state.staggerDelaySec = Math.max(0, Math.min(30, Number(body.staggerDelaySec) || 0));
+      }
       saveState(state);
       sendJson(res, 200, buildProfilesPayload());
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/profiles/bulk-view') {
+      const body = await readJsonBody(req);
+      const vm = ['desktop', 'android', 'iphone'].includes(body.viewMode) ? body.viewMode : 'android';
+      const state = loadState();
+      state.defaultViewMode = vm;
+      state.launchViewOverride = vm;
+      for (let i = 1; i <= state.profileCount; i++) {
+        const key = String(i);
+        state.profiles[key] = { ...(state.profiles[key] || {}), viewModeChoice: 'default' };
+      }
+      saveState(state);
+      sendJson(res, 200, { ok: true, viewMode: vm, updated: state.profileCount });
       return;
     }
 
@@ -3309,7 +7599,7 @@ if (openArg) {
 
     if (req.method === 'POST' && reqUrl === '/api/profile-proxy') {
       const body = await readJsonBody(req);
-      const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
+      const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
       const choice = String(body.choice || 'auto');
       if (choice !== 'auto' && choice !== 'direct' && !/^idx:\\d+$/.test(choice)) {
         sendJson(res, 400, { error: 'Invalid proxy assignment.' });
@@ -3325,7 +7615,7 @@ if (openArg) {
 
     if (req.method === 'POST' && reqUrl === '/api/profile-proxy-swap') {
       const body = await readJsonBody(req);
-      const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
+      const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
       const st = loadState();
       const proxies = loadProxies();
       if (proxies.length === 0) {
@@ -3371,7 +7661,7 @@ if (openArg) {
 
     if (req.method === 'POST' && reqUrl === '/api/proxies/check-profile') {
       const body = await readJsonBody(req);
-      const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
+      const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
       const checkYouTube = body.checkYouTube !== false;
       const st = loadState();
       const proxies = loadProxies();
@@ -3563,10 +7853,117 @@ if (openArg) {
       return;
     }
 
+    if (req.method === 'GET' && reqUrl === '/api/external-drives') {
+      try {
+        sendJson(res, 200, { drives: detectExternalDrives() });
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not detect external drives.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/browse-folder') {
+      try {
+        const picked = await openNativeFolderDialog();
+        sendJson(res, 200, picked);
+      } catch (e) {
+        sendJson(res, 200, { ok: false, fallback: true, error: e.message || 'Could not open folder picker.' });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl === '/api/system-chrome-profiles') {
+      try {
+        const urlObj = new URL(req.url || '/api/system-chrome-profiles', 'http://127.0.0.1');
+        const sourcePath = urlObj.searchParams.get('sourcePath') || '';
+        sendJson(res, 200, listSystemChromeProfiles(sourcePath));
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not scan profile folder.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/import-system-chrome') {
+      try {
+        const body = await readJsonBody(req);
+        const copyMode = body.copyMode === 'full' ? 'full' : 'login_only';
+        const splitSubAccounts = Boolean(body.splitSubAccounts);
+        const skipDuplicates = body.skipDuplicates === undefined ? true : Boolean(body.skipDuplicates);
+        const sourcePath = typeof body.sourcePath === 'string' ? body.sourcePath : '';
+        const result = startOrResumeSystemChromeImport(body.dirNames, Boolean(body.resume), copyMode, splitSubAccounts, skipDuplicates, sourcePath);
+        if (!result.ok) {
+          sendJson(res, result.statusCode || 400, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result);
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not copy profiles.' });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl === '/api/subaccounts/scan') {
+      try {
+        sendJson(res, 200, scanExistingProfilesSubAccounts());
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not scan existing profiles for sub-accounts.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/subaccounts/split-missing') {
+      try {
+        const body = await readJsonBody(req);
+        const result = splitMissingSubAccountsInProfiles(body.profileIndices);
+        if (!result.ok) {
+          sendJson(res, result.statusCode || 400, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result);
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not separate missing sub-accounts.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/split-profile-accounts') {
+      try {
+        const body = await readJsonBody(req);
+        const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
+        const result = splitProfileAccounts(idx);
+        if (!result.ok) {
+          sendJson(res, result.statusCode || 400, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result);
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not split sub-accounts.' });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl === '/api/import-system-chrome/status') {
+      sendJson(res, 200, getImportJobSnapshot());
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/import-system-chrome/cancel') {
+      if (importRunning) importCancelRequested = true;
+      sendJson(res, 200, { ok: true, cancelling: importRunning });
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/import-system-chrome/discard') {
+      const r = discardImportJob();
+      if (!r.ok) { sendJson(res, 409, { error: r.error }); return; }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (req.method === 'POST' && reqUrl === '/api/launch') {
       const body = await readJsonBody(req);
-      const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
-      const mode = body.mode === 'watch' ? 'watch' : 'signin';
+      const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
+      const mode = body.mode === 'watch' ? 'watch' : body.mode === 'test_ip' ? 'test_ip' : 'signin';
       if (typeof body.videoUrl === 'string' && body.videoUrl.trim()) {
         const st = loadState();
         st.videoUrl = body.videoUrl.trim();
@@ -3577,38 +7974,109 @@ if (openArg) {
         sendJson(res, 409, { error: result.error });
         return;
       }
-      sendJson(res, 200, { ok: true, index: idx });
+      sendJson(res, 200, {
+        ok: true,
+        index: idx,
+        proxied: Boolean(result.proxied),
+        proxyLabel: result.proxyLabel || '',
+        relayPort: result.relayPort || 0,
+        location: result.location || null
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl === '/api/launch-status') {
+      sendJson(res, 200, getLaunchJobSnapshot());
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/launch-stop') {
+      if (activeLaunchJob && activeLaunchJob.status === 'running') {
+        launchCancelRequested = true;
+      }
+      sendJson(res, 200, { ok: true, stopping: Boolean(activeLaunchJob && activeLaunchJob.status === 'running') });
       return;
     }
 
     if (req.method === 'POST' && reqUrl === '/api/launch-signed-in') {
+      if (activeLaunchJob && activeLaunchJob.status === 'running') {
+        sendJson(res, 409, { error: 'A launch sequence is already opening profiles (' + activeLaunchJob.launched + '/' + activeLaunchJob.total + '). Wait or click Stop Queue.' });
+        return;
+      }
       const body = await readJsonBody(req);
       const st = loadState();
       const payload = buildProfilesPayload();
       const filterGroup = typeof body.group === 'string' ? body.group.trim() : '';
+      const rawIndices = Array.isArray(body.profileIndices)
+        ? Array.from(new Set(body.profileIndices.map(n => Number(n)).filter(n => Number.isInteger(n) && n >= 1)))
+        : [];
+      const limitCount = Number(body.limitCount);
+      const includeAllClosed = Boolean(body.includeAllClosed);
+      const activeEngine = VALID_SEARCH_ENGINES.includes(body.searchEngine) ? body.searchEngine : (st.searchEngine || 'google');
+      const videoUrls = Array.isArray(body.videoUrls)
+        ? body.videoUrls
+            .map(u => String(u || '').trim())
+            .filter(Boolean)
+            .map(u => resolveTargetUrl(u, activeEngine))
+        : [];
+
       let targets = payload.profiles.filter(p => !p.isOpen);
-      if (filterGroup) {
+      if (rawIndices.length > 0) {
+        const pickSet = new Set(rawIndices);
+        targets = targets.filter(p => pickSet.has(p.index));
+      } else if (filterGroup) {
         targets = targets.filter(p => p.group === filterGroup);
-      } else {
+      } else if (!includeAllClosed) {
         targets = targets.filter(p => p.status === 'signed_in');
       }
+
+      if (Number.isFinite(limitCount) && limitCount > 0) {
+        targets = targets.slice(0, Math.floor(limitCount));
+      }
+
       if (targets.length === 0) {
-        sendJson(res, 400, { error: filterGroup ? ('No closed profiles found in group "' + filterGroup + '".') : 'No signed-in closed profiles yet. Sign into Profile 1, Profile 2, etc. first.' });
+        sendJson(res, 400, {
+          error: rawIndices.length > 0
+            ? 'All selected profiles are already open.'
+            : filterGroup
+            ? ('No closed profiles found in group "' + filterGroup + '".')
+            : includeAllClosed
+            ? 'All profile slots are currently open.'
+            : 'No signed-in closed profiles yet. Sign in first OR switch Open Scope to "All Closed Profiles".'
+        });
         return;
       }
+
+      const staggerDelaySec = body.staggerDelaySec !== undefined
+        ? Math.max(0, Math.min(30, Number(body.staggerDelaySec) || 0))
+        : (st.staggerDelaySec !== undefined ? st.staggerDelaySec : 3);
+      const viewModeOverride = ['android', 'iphone', 'desktop'].includes(body.viewModeOverride)
+        ? body.viewModeOverride
+        : (st.launchViewOverride || '');
+      const tileLayout = VALID_TILE_LAYOUTS.includes(body.tileLayout) ? body.tileLayout : (st.tileLayout || 'auto');
       const batchSize = Math.max(1, Math.min(25, Number(body.batchSize) || st.batchSize || 5));
-      const delayMs = Math.max(0, Math.min(30, body.batchDelaySec !== undefined ? Number(body.batchDelaySec) : (st.batchDelaySec || 2))) * 1000;
-      let launched = 0;
-      for (let i = 0; i < targets.length; i++) {
-        const t = targets[i];
-        const r = await launchChromeProfile(t.index, 'watch', body.videoUrl, { slotIndex: i, totalSlots: targets.length });
-        if (r.ok) launched++;
-        if (i < targets.length - 1) {
-          const isWaveEnd = ((i + 1) % batchSize === 0);
-          await new Promise(r2 => setTimeout(r2, isWaveEnd ? Math.max(700, delayMs) : 450));
-        }
-      }
-      sendJson(res, 200, { ok: true, launched, batchSize });
+      const batchDelaySec = Math.max(0, Math.min(30, body.batchDelaySec !== undefined ? Number(body.batchDelaySec) : (st.batchDelaySec || 2)));
+
+      runLaunchQueueAsync(targets, {
+        videoUrl: body.videoUrl,
+        videoUrls,
+        staggerDelaySec,
+        viewModeOverride,
+        tileLayout,
+        batchSize,
+        batchDelaySec
+      });
+
+      sendJson(res, 200, {
+        ok: true,
+        started: true,
+        queued: targets.length,
+        launched: targets.length,
+        requested: targets.length,
+        staggerDelaySec,
+        usedMultiUrls: videoUrls.length,
+        job: getLaunchJobSnapshot()
+      });
       return;
     }
 
@@ -3629,7 +8097,7 @@ if (openArg) {
 
     if (req.method === 'POST' && reqUrl === '/api/profile-meta') {
       const body = await readJsonBody(req);
-      const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
+      const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
       const st = loadState();
       const key = String(idx);
       const prev = st.profiles[key] || {};
@@ -3736,7 +8204,7 @@ if (openArg) {
 
     if (req.method === 'POST' && reqUrl === '/api/profile-status') {
       const body = await readJsonBody(req);
-      const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
+      const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
       const st = loadState();
       const key = String(idx);
       st.profiles[key] = {
@@ -3751,7 +8219,7 @@ if (openArg) {
 
     if (req.method === 'POST' && reqUrl === '/api/profile-view') {
       const body = await readJsonBody(req);
-      const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
+      const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
       const vm = ['default', 'desktop', 'android', 'iphone'].includes(body.viewMode) ? body.viewMode : 'default';
       const st = loadState();
       const key = String(idx);
@@ -3774,7 +8242,7 @@ if (openArg) {
           else { freedBytes += r.freedBytes; clearedProfiles++; }
         }
       } else {
-        const idx = Math.max(1, Math.min(50, Number(body.index) || 1));
+        const idx = Math.max(1, Math.min(500, Number(body.index) || 1));
         const r = clearProfileCacheOnly(idx);
         if (r.skipped) skippedOpen++;
         else { freedBytes += r.freedBytes; clearedProfiles++; }
@@ -3783,9 +8251,69 @@ if (openArg) {
       return;
     }
 
+    if (req.method === 'GET' && reqUrl === '/api/cleanup/scan') {
+      try {
+        sendJson(res, 200, scanProfilesCleanup());
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not scan profiles for cleanup.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/cleanup/run') {
+      try {
+        const body = await readJsonBody(req);
+        const mode = body.mode === 'strip_bloat' ? 'strip_bloat' : 'cache_only';
+        const includeIndexedDb = Boolean(body.includeIndexedDb);
+        const profileIndices = Array.isArray(body.profileIndices) ? body.profileIndices : null;
+        sendJson(res, 200, runProfilesCleanup(mode, includeIndexedDb, profileIndices));
+      } catch (e) {
+        sendJson(res, 500, { error: e.message || 'Could not clean profile bloat.' });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/profile/stop') {
+      const body = await readJsonBody(req);
+      const idx = Number(body.index);
+      if (!Number.isInteger(idx) || idx <= 0) {
+        sendJson(res, 400, { error: 'Invalid profile index.' });
+        return;
+      }
+      const r = stopRunningProfile(idx);
+      sendJson(res, 200, r);
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/profile/media-control') {
+      const body = await readJsonBody(req);
+      const action = body.action === 'play' ? 'play' : 'pause';
+      const target = body.index;
+      if (target === 'all') {
+        const results = [];
+        for (const idx of runningProcs.keys()) {
+          results.push(await controlChromeMedia(idx, action));
+        }
+        sendJson(res, 200, { ok: true, action, controlled: results.length });
+      } else {
+        const idx = Number(target);
+        const resCtrl = await controlChromeMedia(idx, action);
+        sendJson(res, 200, resCtrl);
+      }
+      return;
+    }
+
     if (req.method === 'POST' && reqUrl === '/api/close-all') {
-      const closed = closeAllRunningProfiles();
-      sendJson(res, 200, { ok: true, closed });
+      const body = await readJsonBody(req);
+      const mode = body.mode || 'sequential'; // 'sequential' (one-by-one) or 'simultaneous'
+      const delayMs = Number.isFinite(body.delayMs) ? Number(body.delayMs) : 350;
+      if (mode === 'sequential') {
+        const r = await closeAllSequential(delayMs);
+        sendJson(res, 200, r);
+      } else {
+        const r = closeAllSimultaneously();
+        sendJson(res, 200, r);
+      }
       return;
     }
 
@@ -3936,7 +8464,7 @@ if (openArg) {
       console.log('  Keep this window open while launching profiles.');
       console.log('====================================================');
       console.log('');
-      openDashboardInBrowser(url);
+      if (!process.env.NO_OPEN_BROWSER) openDashboardInBrowser(url);
     });
   });
 
