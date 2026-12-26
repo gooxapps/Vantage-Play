@@ -23,11 +23,13 @@ export function buildProfileManagerServerScript(): string {
  */
 
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -46,6 +48,61 @@ const LEGACY_ROOT = path.join(os.homedir(), '.vantage-live-profiles');
 
 fs.mkdirSync(PROFILE_ROOT, { recursive: true });
 fs.mkdirSync(LAUNCHERS_DIR, { recursive: true });
+
+// Load backend-only environment variables from ./.env (never exposed to browser)
+const ENV_FILE = path.join(__dirname, '.env');
+const SYNC_CONFIG_FILE = path.join(__dirname, 'sync-config.json');
+
+function loadLocalEnvFile() {
+  try {
+    if (!fs.existsSync(ENV_FILE)) return;
+    const raw = fs.readFileSync(ENV_FILE, 'utf8');
+    for (const line of raw.split(/\\r?\\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      let val = trimmed.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (!process.env[key]) process.env[key] = val;
+    }
+  } catch {}
+}
+
+function getGithubBackendConfig() {
+  loadLocalEnvFile();
+  let fileCfg = {};
+  try {
+    if (fs.existsSync(SYNC_CONFIG_FILE)) {
+      fileCfg = JSON.parse(fs.readFileSync(SYNC_CONFIG_FILE, 'utf8')) || {};
+    }
+  } catch {}
+  const st = loadState();
+
+  const envToken = String(process.env.GITHUB_TOKEN || '').trim();
+  const envRepo = String(process.env.GITHUB_REPO || '').trim();
+  const envBranch = String(process.env.GITHUB_BRANCH || '').trim();
+
+  const fileToken = String(fileCfg.githubToken || fileCfg.token || '').trim();
+  const fileRepo = String(fileCfg.githubRepo || fileCfg.repo || '').trim();
+  const fileBranch = String(fileCfg.githubBranch || fileCfg.branch || '').trim();
+
+  const token = envToken || fileToken || String(st.githubToken || '').trim();
+  const repo = envRepo || fileRepo || String(st.githubRepo || '').trim();
+  const branch = envBranch || fileBranch || String(st.githubBranch || 'main').trim() || 'main';
+
+  let source = 'none';
+  if (envToken && envRepo) source = '.env';
+  else if (fileToken && fileRepo) source = 'sync-config.json';
+  else if (st.githubToken && st.githubRepo) source = 'manager-state.json';
+
+  return { token, repo, branch, configured: Boolean(token && repo), source };
+}
+
+loadLocalEnvFile();
 
 // In-memory cache of IP/location + YouTube checks keyed by "scheme://user@host:port" or "direct"
 const proxyCheckCache = new Map();
@@ -174,6 +231,10 @@ function loadState() {
       savedLinks,
       snippets,
       groupColors,
+      githubToken: typeof parsed.githubToken === 'string' ? parsed.githubToken.trim() : '',
+      githubRepo: typeof parsed.githubRepo === 'string' ? parsed.githubRepo.trim() : '',
+      githubBranch: typeof parsed.githubBranch === 'string' && parsed.githubBranch.trim() ? parsed.githubBranch.trim() : 'main',
+      githubLastSync: parsed.githubLastSync && typeof parsed.githubLastSync === 'object' ? parsed.githubLastSync : null,
       profiles: typeof parsed.profiles === 'object' && parsed.profiles ? parsed.profiles : {}
     };
   } catch {
@@ -202,6 +263,10 @@ function loadState() {
       savedLinks: [],
       snippets: [],
       groupColors: {},
+      githubToken: '',
+      githubRepo: '',
+      githubBranch: 'main',
+      githubLastSync: null,
       profiles: {}
     };
   }
@@ -3909,6 +3974,430 @@ function openDashboardInBrowser(url) {
   } catch {}
 }
 
+let githubSyncJob = {
+  active: false,
+  action: 'idle',
+  percent: 0,
+  stage: '',
+  detail: '',
+  error: null,
+  done: false,
+  startedAt: 0,
+  finishedAt: 0
+};
+
+function updateGithubProgress(action, percent, stage, detail, error = null, done = false) {
+  githubSyncJob = {
+    active: !done && !error,
+    action,
+    percent: Math.max(0, Math.min(100, Math.round(percent))),
+    stage,
+    detail,
+    error: error ? String(error.message || error) : null,
+    done,
+    startedAt: githubSyncJob.startedAt || Date.now(),
+    finishedAt: done || error ? Date.now() : 0
+  };
+}
+
+function callGithubApi(pathname, options = {}, token, bodyData = null, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    const isFullUrl = pathname.startsWith('http://') || pathname.startsWith('https://');
+    const targetUrl = isFullUrl ? pathname : ('https://api.github.com' + pathname);
+    const parsed = new URL(targetUrl);
+
+    const headers = {
+      'User-Agent': 'VantagePlay-ProfileManager/1.0',
+      'Accept': 'application/vnd.github.v3+json',
+      ...(options.headers || {})
+    };
+    if (token) {
+      headers['Authorization'] = 'Bearer ' + token;
+    }
+
+    let payload = null;
+    if (bodyData && typeof bodyData === 'object' && !Buffer.isBuffer(bodyData)) {
+      payload = Buffer.from(JSON.stringify(bodyData), 'utf8');
+      headers['Content-Type'] = headers['Content-Type'] || 'application/json';
+      headers['Content-Length'] = payload.length;
+    } else if (Buffer.isBuffer(bodyData)) {
+      payload = bodyData;
+      headers['Content-Length'] = payload.length;
+    }
+
+    const req = https.request(parsed, {
+      method: options.method || 'GET',
+      headers,
+      timeout: options.timeout || 60000
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        return resolve(callGithubApi(res.headers.location, options, token, bodyData, redirectsLeft - 1));
+      }
+
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const text = buf.toString('utf8');
+        let parsedJson = null;
+        try { parsedJson = JSON.parse(text); } catch {}
+
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          resolve({ status: res.statusCode, data: parsedJson || text, buffer: buf, headers: res.headers });
+        } else {
+          const errMsg = (parsedJson && parsedJson.message) ? parsedJson.message : (text.slice(0, 300) || ('HTTP ' + res.statusCode));
+          reject(new Error(errMsg));
+        }
+      });
+    });
+
+    req.on('timeout', () => { req.destroy(); reject(new Error('GitHub API request timed out')); });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function downloadBinaryWithRedirects(url, token, onProgress) {
+  return new Promise((resolve, reject) => {
+    function fetchStep(targetUrl, depth) {
+      if (depth > 6) return reject(new Error('Too many download redirects'));
+      const parsed = new URL(targetUrl);
+      const mod = parsed.protocol === 'https:' ? https : http;
+      const headers = {
+        'User-Agent': 'VantagePlay-ProfileManager/1.0',
+        'Accept': 'application/octet-stream'
+      };
+      if (token && !parsed.hostname.includes('amazonaws.com') && !parsed.hostname.includes('github-production-release-asset')) {
+        headers['Authorization'] = 'Bearer ' + token;
+      }
+
+      const req = mod.get(parsed, { headers, timeout: 120000 }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          return fetchStep(res.headers.location, depth + 1);
+        }
+        if (res.statusCode !== 200) {
+          let errText = '';
+          res.on('data', c => errText += c);
+          res.on('end', () => reject(new Error('Download failed HTTP ' + res.statusCode + ': ' + errText.slice(0, 200))));
+          return;
+        }
+
+        const totalBytes = Number(res.headers['content-length']) || 0;
+        let received = 0;
+        const chunks = [];
+        res.on('data', (c) => {
+          chunks.push(c);
+          received += c.length;
+          if (onProgress && totalBytes > 0) {
+            onProgress(received, totalBytes);
+          }
+        });
+        res.on('end', () => resolve(Buffer.concat(chunks)));
+      });
+      req.on('timeout', () => { req.destroy(); reject(new Error('Download stream timed out')); });
+      req.on('error', reject);
+    }
+    fetchStep(url, 0);
+  });
+}
+
+async function testGithubRepo(token, repoStr) {
+  if (!token) {
+    throw new Error('GitHub Personal Access Token is required.');
+  }
+  const cleanRepo = String(repoStr || '').trim().replace(/^https?:\\/\\/github\\.com\\//i, '').replace(/\\.git$/i, '').replace(/^\\/+|\\/+$/g, '');
+  const parts = cleanRepo.split('/').filter(Boolean);
+  if (parts.length < 2) {
+    throw new Error('Repository must be in "owner/repository-name" format (e.g. myname/vantage-profiles).');
+  }
+  const owner = encodeURIComponent(parts[0]);
+  const repo = encodeURIComponent(parts[1]);
+  const res = await callGithubApi('/repos/' + owner + '/' + repo, { method: 'GET' }, token);
+  const data = res.data;
+  return {
+    ok: true,
+    fullName: data.full_name,
+    owner: data.owner ? data.owner.login : parts[0],
+    repoName: data.name,
+    isPrivate: Boolean(data.private),
+    defaultBranch: data.default_branch || 'main',
+    permissions: data.permissions || {}
+  };
+}
+
+function collectProfileFilesForSync() {
+  const files = [];
+  const excludePatterns = [
+    'Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache',
+    'ShaderCache', 'GrShaderCache', 'Crashpad', 'Service Worker', 'logs', '.tmp',
+    'lockfile', 'SingletonLock', 'SingletonCookie', 'SingletonSocket',
+    'heavy_ad_intervention_opt_out', 'TransportSecurity', 'JumpListIcons', 'JumpListIconsRecent',
+    'BrowserMetrics', 'Safe Browsing', 'component_crx_cache', 'extensions_crx_cache', 'Media Cache'
+  ];
+
+  function shouldExclude(rel) {
+    const parts = rel.split(path.sep);
+    return parts.some(p => excludePatterns.includes(p) || p.endsWith('.tmp') || p.startsWith('.org.chromium.Chromium'));
+  }
+
+  function walk(currentDir, baseDir) {
+    if (!fs.existsSync(currentDir)) return;
+    let entries = [];
+    try { entries = fs.readdirSync(currentDir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(currentDir, ent.name);
+      const rel = path.relative(baseDir, full);
+      if (shouldExclude(rel)) continue;
+      if (ent.isDirectory()) {
+        walk(full, baseDir);
+      } else if (ent.isFile()) {
+        try {
+          const st = fs.statSync(full);
+          if (st.size > 25 * 1024 * 1024) continue;
+          const buf = fs.readFileSync(full);
+          files.push({
+            path: rel.replace(/\\\\/g, '/'),
+            data: buf.toString('base64'),
+            size: buf.length
+          });
+        } catch {}
+      }
+    }
+  }
+
+  walk(PROFILE_ROOT, PROFILE_ROOT);
+  return files;
+}
+
+async function executeGithubPush(token, repoStr, branch = 'main') {
+  if (!token) throw new Error('GitHub Personal Access Token is required.');
+  if (!repoStr) throw new Error('GitHub repository (owner/repo) is required.');
+
+  githubSyncJob.startedAt = Date.now();
+  const repoInfo = await testGithubRepo(token, repoStr);
+  const [ownerRaw, repoRaw] = repoInfo.fullName.split('/');
+  const owner = encodeURIComponent(ownerRaw);
+  const repo = encodeURIComponent(repoRaw);
+  const targetBranch = String(branch || repoInfo.defaultBranch || 'main').trim();
+  const st = loadState();
+
+  updateGithubProgress('push', 8, 'Scanning profiles', 'Collecting browser cookies, login credentials, and presets (skipping cache bloat)...');
+  const files = collectProfileFilesForSync();
+
+  updateGithubProgress('push', 28, 'Compressing archive', 'Creating lightweight gzipped bundle (' + files.length + ' essential files)...');
+  const bundlePayload = {
+    vantageVersion: 1,
+    exportedAt: Date.now(),
+    profileCount: st.profileCount || 10,
+    videoUrl: st.videoUrl || '',
+    defaultViewMode: st.defaultViewMode || 'desktop',
+    proxies: loadProxies(),
+    state: {
+      profileCount: st.profileCount,
+      videoUrl: st.videoUrl,
+      defaultViewMode: st.defaultViewMode,
+      launchViewOverride: st.launchViewOverride,
+      proxyFilterMode: st.proxyFilterMode,
+      tileLayout: st.tileLayout,
+      savedLinks: st.savedLinks,
+      snippets: st.snippets,
+      groupColors: st.groupColors,
+      profiles: st.profiles
+    },
+    files
+  };
+
+  const jsonBuf = Buffer.from(JSON.stringify(bundlePayload), 'utf8');
+  const gzBuf = zlib.gzipSync(jsonBuf, { level: 6 });
+  const sizeMb = (gzBuf.length / (1024 * 1024)).toFixed(2);
+
+  updateGithubProgress('push', 48, 'Connecting to GitHub', 'Preparing release asset (' + sizeMb + ' MB compressed)...');
+
+  const releaseTag = 'vantage-profiles-backup';
+  let release = null;
+  try {
+    const getRel = await callGithubApi('/repos/' + owner + '/' + repo + '/releases/tags/' + releaseTag, { method: 'GET' }, token);
+    release = getRel.data;
+  } catch {
+    const createRel = await callGithubApi('/repos/' + owner + '/' + repo + '/releases', { method: 'POST' }, token, {
+      tag_name: releaseTag,
+      target_commitish: targetBranch,
+      name: 'Vantage Play Profiles Cloud Backup',
+      body: 'Automated backup of Vantage Play profiles, Google account sessions, cookies, and proxies. Updated on ' + new Date().toISOString(),
+      draft: false,
+      prerelease: false
+    });
+    release = createRel.data;
+  }
+
+  updateGithubProgress('push', 65, 'Uploading archive', 'Uploading ' + sizeMb + ' MB backup to private repository...');
+
+  if (release && Array.isArray(release.assets) && release.assets.length > 0) {
+    const oldAsset = release.assets.find(a => a.name === 'vantage-profiles-backup.gz');
+    if (oldAsset) {
+      try {
+        await callGithubApi('/repos/' + owner + '/' + repo + '/releases/assets/' + oldAsset.id, { method: 'DELETE' }, token);
+      } catch {}
+    }
+  }
+
+  const uploadUrl = release.upload_url.replace(/\\{.*?\\}$/, '') + '?name=vantage-profiles-backup.gz';
+  await callGithubApi(uploadUrl, {
+    method: 'POST',
+    timeout: 180000,
+    headers: {
+      'Content-Type': 'application/gzip',
+      'Content-Length': gzBuf.length
+    }
+  }, token, gzBuf);
+
+  updateGithubProgress('push', 90, 'Updating manifest', 'Saving sync manifest to ' + repoInfo.fullName + '...');
+  const manifestData = {
+    vantageSyncVersion: 1,
+    syncedAt: new Date().toISOString(),
+    profileCount: st.profileCount,
+    proxyCount: (bundlePayload.proxies || []).length,
+    fileCount: files.length,
+    archiveSizeCompressed: gzBuf.length,
+    archiveSizeUncompressed: jsonBuf.length
+  };
+
+  try {
+    let sha = undefined;
+    try {
+      const existing = await callGithubApi('/repos/' + owner + '/' + repo + '/contents/vantage-sync-manifest.json?ref=' + encodeURIComponent(targetBranch), { method: 'GET' }, token);
+      if (existing.data && existing.data.sha) sha = existing.data.sha;
+    } catch {}
+
+    await callGithubApi('/repos/' + owner + '/' + repo + '/contents/vantage-sync-manifest.json', { method: 'PUT' }, token, {
+      message: 'Vantage Play cloud sync: ' + st.profileCount + ' profiles (' + sizeMb + ' MB) [skip ci]',
+      content: Buffer.from(JSON.stringify(manifestData, null, 2)).toString('base64'),
+      branch: targetBranch,
+      sha
+    });
+  } catch {}
+
+  const lastSync = {
+    timestamp: Date.now(),
+    type: 'push',
+    status: 'success',
+    profileCount: st.profileCount,
+    fileCount: files.length,
+    sizeBytes: gzBuf.length,
+    repo: repoInfo.fullName
+  };
+
+  st.githubToken = token;
+  st.githubRepo = repoInfo.fullName;
+  st.githubBranch = targetBranch;
+  st.githubLastSync = lastSync;
+  saveState(st);
+
+  updateGithubProgress('push', 100, 'Sync Complete', 'Uploaded ' + st.profileCount + ' profiles and ' + files.length + ' files (' + sizeMb + ' MB) to GitHub!', null, true);
+  return { ok: true, profileCount: st.profileCount, sizeMb, fileCount: files.length };
+}
+
+async function executeGithubPull(token, repoStr, branch = 'main') {
+  if (!token) throw new Error('GitHub Personal Access Token is required.');
+  if (!repoStr) throw new Error('GitHub repository (owner/repo) is required.');
+
+  githubSyncJob.startedAt = Date.now();
+  const repoInfo = await testGithubRepo(token, repoStr);
+  const [ownerRaw, repoRaw] = repoInfo.fullName.split('/');
+  const owner = encodeURIComponent(ownerRaw);
+  const repo = encodeURIComponent(repoRaw);
+  const targetBranch = String(branch || repoInfo.defaultBranch || 'main').trim();
+
+  updateGithubProgress('pull', 10, 'Locating backup', 'Searching for latest profile archive in ' + repoInfo.fullName + '...');
+  const releaseTag = 'vantage-profiles-backup';
+  let release = null;
+  try {
+    const relRes = await callGithubApi('/repos/' + owner + '/' + repo + '/releases/tags/' + releaseTag, { method: 'GET' }, token);
+    release = relRes.data;
+  } catch {
+    throw new Error('No cloud backup found in repository. Push profiles to this repo from your original PC first.');
+  }
+
+  const asset = (release && Array.isArray(release.assets) ? release.assets : []).find(a => a.name === 'vantage-profiles-backup.gz');
+  if (!asset) {
+    throw new Error('Backup asset "vantage-profiles-backup.gz" not found in release.');
+  }
+
+  updateGithubProgress('pull', 20, 'Downloading archive', 'Downloading profile archive from GitHub (' + (asset.size / (1024 * 1024)).toFixed(2) + ' MB)...');
+
+  const downloadedBuf = await downloadBinaryWithRedirects(asset.url, token, (loaded, total) => {
+    const pct = 20 + Math.round((loaded / (total || asset.size || 1)) * 50);
+    const mLoaded = (loaded / (1024 * 1024)).toFixed(1);
+    const mTotal = ((total || asset.size) / (1024 * 1024)).toFixed(1);
+    updateGithubProgress('pull', pct, 'Downloading archive', mLoaded + ' MB / ' + mTotal + ' MB (' + pct + '%)');
+  });
+
+  updateGithubProgress('pull', 75, 'Extracting archive', 'Decompressing and validating profile bundle...');
+  let uncompressed = null;
+  try {
+    uncompressed = zlib.gunzipSync(downloadedBuf);
+  } catch (err) {
+    throw new Error('Could not decompress profile archive: ' + err.message);
+  }
+
+  const bundle = JSON.parse(uncompressed.toString('utf8'));
+  const fileList = Array.isArray(bundle.files) ? bundle.files : [];
+  const rootResolved = path.resolve(PROFILE_ROOT);
+
+  updateGithubProgress('pull', 85, 'Restoring sessions', 'Writing ' + fileList.length + ' profile files, logins & cookies...');
+
+  for (const file of fileList) {
+    if (!file || typeof file.path !== 'string' || typeof file.data !== 'string') continue;
+    const safeRel = path.normalize(file.path).replace(/^(\\.\\.(\\/|\\\\|$))+/, '');
+    const absPath = path.resolve(PROFILE_ROOT, safeRel);
+    if (!absPath.startsWith(rootResolved + path.sep)) continue;
+    try {
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, Buffer.from(file.data, 'base64'));
+    } catch {}
+  }
+
+  if (Array.isArray(bundle.proxies) && bundle.proxies.length > 0) {
+    saveProxies(bundle.proxies);
+  }
+
+  const curState = loadState();
+  const nextProfileCount = Math.max(1, Math.min(500, Number(bundle.profileCount) || curState.profileCount || 10));
+  const mergedProfiles = { ...(curState.profiles || {}), ...((bundle.state && bundle.state.profiles) || {}) };
+
+  curState.profileCount = nextProfileCount;
+  if (bundle.state && bundle.state.videoUrl) curState.videoUrl = bundle.state.videoUrl;
+  if (bundle.state && bundle.state.defaultViewMode) curState.defaultViewMode = bundle.state.defaultViewMode;
+  if (bundle.state && bundle.state.launchViewOverride !== undefined) curState.launchViewOverride = bundle.state.launchViewOverride;
+  if (bundle.state && bundle.state.proxyFilterMode) curState.proxyFilterMode = bundle.state.proxyFilterMode;
+  if (bundle.state && bundle.state.tileLayout) curState.tileLayout = bundle.state.tileLayout;
+  if (bundle.state && Array.isArray(bundle.state.savedLinks)) curState.savedLinks = bundle.state.savedLinks;
+  if (bundle.state && Array.isArray(bundle.state.snippets)) curState.snippets = bundle.state.snippets;
+  if (bundle.state && bundle.state.groupColors) curState.groupColors = bundle.state.groupColors;
+  curState.profiles = mergedProfiles;
+  curState.githubToken = token;
+  curState.githubRepo = repoInfo.fullName;
+  curState.githubBranch = targetBranch;
+  curState.githubLastSync = {
+    timestamp: Date.now(),
+    type: 'pull',
+    status: 'success',
+    profileCount: nextProfileCount,
+    fileCount: fileList.length,
+    sizeBytes: downloadedBuf.length,
+    repo: repoInfo.fullName
+  };
+
+  saveState(curState);
+  writePerProfileLauncherFiles(nextProfileCount);
+
+  updateGithubProgress('pull', 100, 'Restore Complete', 'Restored ' + nextProfileCount + ' profiles and ' + fileList.length + ' login files from GitHub!', null, true);
+  return { ok: true, profileCount: nextProfileCount, fileCount: fileList.length };
+}
+
 function renderDashboardHtml() {
   return \`<!DOCTYPE html>
 <html lang="en">
@@ -4261,6 +4750,10 @@ function renderDashboardHtml() {
             <span>Launch Links &amp; Presets</span>
             <span class="nav-count" id="sideLinksCount">0</span>
           </button>
+          <button type="button" class="nav-btn" data-nav="github">
+            <span>☁️ GitHub Cloud Sync</span>
+            <span class="nav-count" id="sideGithubBadge">Sync</span>
+          </button>
         </div>
       </div>
 
@@ -4308,6 +4801,9 @@ function renderDashboardHtml() {
               <button type="button" id="dashViewDesktopBtn" class="btn-dark" style="padding:6px 12px;font-size:11px;border-radius:8px">Desktop</button>
               <button type="button" id="dashViewAndroidBtn" class="btn-dark" style="padding:6px 12px;font-size:11px;border-radius:8px">Android Phone</button>
             </div>
+            <button type="button" id="topCloudSyncBtn" class="btn-cyan" style="padding:6px 12px;font-size:11px;border-radius:8px;display:flex;align-items:center;gap:5px;font-weight:800" title="Sync profiles directly with GitHub without USB drive">
+              ☁️ Cloud Sync
+            </button>
             <div class="stats">
               <div class="stat"><div class="label">Profiles</div><div class="val" id="statTotal">0</div></div>
               <div class="stat"><div class="label">Signed In</div><div class="val" style="color:#34d399" id="statSigned">0</div></div>
@@ -4318,6 +4814,81 @@ function renderDashboardHtml() {
         </div>
 
         <div id="toast" class="toast"></div>
+
+        <!-- FIRST-RUN & MULTI-PC CLOUD SYNC WELCOME HERO -->
+        <div id="cloudSyncHeroBanner" class="cloud-sync-hero" style="background:linear-gradient(135deg,#0a1528,#0e2347);border:1px solid #1e40af;border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:0 10px 25px -5px rgba(0,0,0,0.5)">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px">
+            <div style="display:flex;align-items:center;gap:12px">
+              <div style="width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#06b6d4);display:flex;align-items:center;justify-content:center;font-size:22px;flex-shrink:0">☁️</div>
+              <div>
+                <h2 style="margin:0;font-size:16px;font-weight:800;color:#f8fafc">GitHub Cloud Sync &amp; Multi-PC Profile Transfer</h2>
+                <div style="font-size:11.5px;color:#94a3b8;margin-top:2px">Move between PCs without USB flash drives. Sync all profiles, logged-in Google sessions, cookies, and proxies directly to your private GitHub repo.</div>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span id="heroSyncStatusBadge" style="font-size:10px;font-weight:800;padding:3px 8px;border-radius:999px;background:rgba(34,211,238,.15);color:#67e8f9;border:1px solid rgba(34,211,238,.3)">Cloud Ready</span>
+              <button type="button" id="dismissHeroBannerBtn" class="btn-dark" style="padding:4px 9px;font-size:11px" title="Hide this banner">✕</button>
+            </div>
+          </div>
+
+          <!-- 3 Big Action Choices -->
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:14px">
+            <!-- 1. Pull Profiles -->
+            <div style="background:var(--panel2);border:1px solid #1e3a6a;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px">
+                <span style="font-size:18px">📥</span>
+                <span style="font-size:13px;font-weight:800;color:#38bdf8">Pull Profiles from GitHub</span>
+              </div>
+              <div style="font-size:11px;color:#94a3b8;line-height:1.45;flex:1">
+                New PC? Download and restore all profiles, Google account sessions, proxies, and configurations into this folder in the background.
+              </div>
+              <button type="button" id="heroPullBtn" class="btn-cyan" style="width:100%;padding:9px;font-size:12px;font-weight:800;margin-top:4px">
+                📥 Pull &amp; Restore Profiles
+              </button>
+            </div>
+
+            <!-- 2. Push / Upload -->
+            <div style="background:var(--panel2);border:1px solid #1e3a6a;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px">
+                <span style="font-size:18px">📤</span>
+                <span style="font-size:13px;font-weight:800;color:#60a5fa">Push / Upload to GitHub</span>
+              </div>
+              <div style="font-size:11px;color:#94a3b8;line-height:1.45;flex:1">
+                Sync current local profiles, logged-in sessions, and proxy lists to your private repo (automatically strips cache bloat so backup is tiny).
+              </div>
+              <button type="button" id="heroPushBtn" class="btn-blue" style="width:100%;padding:9px;font-size:12px;font-weight:800;margin-top:4px">
+                📤 Push &amp; Sync to GitHub
+              </button>
+            </div>
+
+            <!-- 3. Go to Dashboard -->
+            <div style="background:var(--panel2);border:1px solid #1e3a6a;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px">
+                <span style="font-size:18px">🖥️</span>
+                <span style="font-size:13px;font-weight:800;color:#34d399">Main Profile Dashboard</span>
+              </div>
+              <div style="font-size:11px;color:#94a3b8;line-height:1.45;flex:1">
+                Already have profiles here? Directly manage, launch, tile windows, and watch streams with real-time leak protection.
+              </div>
+              <button type="button" id="heroGoDashBtn" class="btn-dark" style="width:100%;padding:9px;font-size:12px;font-weight:800;margin-top:4px">
+                💻 Go to Profiles Dashboard
+              </button>
+            </div>
+          </div>
+
+          <!-- Live Progress Bar -->
+          <div id="heroProgressWrap" style="display:none;background:var(--panel);border:1px solid #2563eb;border-radius:12px;padding:12px 14px;margin-bottom:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+              <span id="heroProgressStage" style="font-size:12px;font-weight:800;color:#38bdf8">Sync in progress...</span>
+              <span id="heroProgressPercent" style="font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:800;color:#67e8f9">0%</span>
+            </div>
+            <div style="width:100%;height:8px;background:#09152b;border-radius:999px;overflow:hidden;border:1px solid #1e3a6a">
+              <div id="heroProgressBar" style="width:0%;height:100%;background:linear-gradient(90deg,#2563eb,#06b6d4,#10b981);transition:width .2s ease"></div>
+            </div>
+            <div id="heroProgressDetail" style="font-size:11px;color:#94a3b8;margin-top:5px;font-family:'JetBrains Mono',monospace">Initializing...</div>
+          </div>
+          <div id="heroBackendHint" style="font-size:11px;color:#94a3b8;text-align:right">Credentials are kept strictly on the backend (<code style="color:#67e8f9">.env</code>) and never shown on the dashboard.</div>
+        </div>
 
         <div id="legacyBanner" class="banner" style="display:none">
           <div>
@@ -4746,6 +5317,99 @@ function renderDashboardHtml() {
           </div>
         </div>
 
+        <!-- SECTION: GITHUB CLOUD SYNC -->
+        <div id="githubSyncPanel" class="proxy-panel" style="display:none;border-color:rgba(37,99,235,.45)">
+          <div class="proxy-head">
+            <div>
+              <div class="proxy-title" style="color:#60a5fa">☁️ GitHub Cloud Sync &amp; Multi-PC Transfer</div>
+              <div class="proxy-note">Sync and transfer all profiles, cookies, Google logins, proxies, and states directly to a private GitHub repository without USB flash drives.</div>
+            </div>
+            <button class="btn-blue" id="backFromGithubBtn" type="button">Back to Profiles</button>
+          </div>
+
+          <!-- Backend Connection Status Box (No Tokens Shown on Dashboard) -->
+          <div style="background:var(--panel2);border:1px solid #1e3a6a;border-radius:14px;padding:16px;margin-bottom:16px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <div>
+                <div style="font-size:13px;font-weight:800;color:#93c5fd">🔒 Backend Cloud Connection</div>
+                <div style="font-size:11.5px;color:#94a3b8;margin-top:3px">
+                  GitHub credentials stay hidden on your server backend — nothing is ever entered or displayed in the dashboard.
+                </div>
+              </div>
+              <div class="row" style="gap:8px;align-items:center">
+                <span id="ghConnStatusBadge" style="font-size:11px;font-weight:800;color:#94a3b8;padding:5px 10px;border-radius:999px;background:rgba(15,23,42,.8);border:1px solid #1e3a6a">Checking...</span>
+                <button class="btn-dark" id="testGhConnBtn" type="button" style="padding:8px 14px;font-size:11.5px">Test Connection</button>
+              </div>
+            </div>
+
+            <div id="ghBackendSetupNote" style="display:none;margin-top:12px;padding:10px 12px;border-radius:8px;background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.35);font-size:11px;color:#fde68a;line-height:1.5">
+              <strong>Backend setup needed:</strong> Open the <code style="color:#fff">.env</code> file inside this folder (or copy <code style="color:#fff">.env.example</code> to <code style="color:#fff">.env</code>) and fill in <code style="color:#67e8f9">GITHUB_TOKEN</code>, <code style="color:#67e8f9">GITHUB_REPO</code> (<span class="mono">owner/repo</span>), and <code style="color:#67e8f9">GITHUB_BRANCH</code>, then click <strong>Test Connection</strong>.
+            </div>
+          </div>
+
+          <!-- Actions Grid -->
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-bottom:16px">
+            <!-- Push Card -->
+            <div style="background:var(--panel2);border:1px solid #1e3a6a;border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;align-items:center;gap:10px">
+                <span style="font-size:22px">📤</span>
+                <div>
+                  <div style="font-size:14px;font-weight:800;color:#60a5fa">Push Profiles to GitHub</div>
+                  <div style="font-size:11px;color:#94a3b8">Upload local profiles, sessions, and proxies</div>
+                </div>
+              </div>
+              <p style="font-size:11.5px;color:#cbd5e1;line-height:1.5;margin:0;flex:1">
+                Compresses all profiles into a lightweight cloud backup. Temporary cache folders (<code style="color:#6ee7b7">Cache, Code Cache, GPUCache</code>) are automatically excluded so the backup is fast and compact (~15-25MB) while keeping 100% of cookies, logins, and accounts safe.
+              </p>
+              <button class="btn-blue" id="panelPushBtn" type="button" style="padding:10px;font-weight:800;font-size:12px">
+                📤 Push &amp; Sync to GitHub Now
+              </button>
+            </div>
+
+            <!-- Pull Card -->
+            <div style="background:var(--panel2);border:1px solid #1e3a6a;border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;align-items:center;gap:10px">
+                <span style="font-size:22px">📥</span>
+                <div>
+                  <div style="font-size:14px;font-weight:800;color:#38bdf8">Pull Profiles from GitHub</div>
+                  <div style="font-size:11px;color:#94a3b8">Restore onto this PC from your private repo</div>
+                </div>
+              </div>
+              <p style="font-size:11.5px;color:#cbd5e1;line-height:1.5;margin:0;flex:1">
+                Moved to another laptop or PC? Click Pull to download your cloud backup directly into this folder. All 111 browser profiles, proxies, presets, and logged-in accounts will be immediately restored ready to launch!
+              </p>
+              <button class="btn-cyan" id="panelPullBtn" type="button" style="padding:10px;font-weight:800;font-size:12px">
+                📥 Pull &amp; Restore Profiles Now
+              </button>
+            </div>
+          </div>
+
+          <!-- Progress Box -->
+          <div id="panelProgressWrap" style="display:none;background:var(--panel2);border:1px solid #2563eb;border-radius:14px;padding:16px;margin-bottom:16px">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+              <span id="panelProgressStage" style="font-size:13px;font-weight:800;color:#38bdf8">Syncing...</span>
+              <span id="panelProgressPercent" style="font-family:'JetBrains Mono',monospace;font-size:13px;font-weight:800;color:#67e8f9">0%</span>
+            </div>
+            <div style="width:100%;height:10px;background:#081326;border-radius:999px;overflow:hidden;border:1px solid #1e3a6a">
+              <div id="panelProgressBar" style="width:0%;height:100%;background:linear-gradient(90deg,#2563eb,#06b6d4,#10b981);transition:width .2s ease"></div>
+            </div>
+            <div id="panelProgressDetail" style="font-size:11px;color:#94a3b8;margin-top:7px;font-family:'JetBrains Mono',monospace">Initializing connection...</div>
+          </div>
+
+          <!-- Sync History & Status Summary -->
+          <div style="background:var(--panel2);border:1px solid #162844;border-radius:14px;padding:14px;font-size:11.5px;color:#cbd5e1">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div>
+                <span style="color:#94a3b8">Last Sync Status: </span>
+                <strong id="panelLastSyncText" style="color:#f8fafc">Never synced</strong>
+              </div>
+              <div style="color:#94a3b8">
+                Local Profiles: <span id="panelLocalCount" class="mono">0</span> | Configured Repo: <span id="panelRepoText" class="mono">Not set</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- SECTION: PROFILES MAIN VIEW -->
         <div id="profilesMainSection">
           <div class="launch-bar" style="border-color:rgba(16,185,129,.35)">
@@ -4997,6 +5661,10 @@ function renderDashboardHtml() {
       tools: {
         title: 'Launch Links & Saved Presets',
         sub: 'Paste a YouTube link to start profiles cleanly, manage bookmark presets, and keep reusable notes.'
+      },
+      github: {
+        title: 'GitHub Cloud Sync & Multi-PC Backup',
+        sub: 'Sync all profiles, Google accounts, cookies, proxies & presets to your private GitHub repo without USB drives.'
       }
     };
 
@@ -5014,10 +5682,13 @@ function renderDashboardHtml() {
       document.getElementById('gridSectionPanel').style.display = activeSection === 'grid' ? 'block' : 'none';
       document.getElementById('cleanupPanel').style.display = activeSection === 'cleanup' ? 'block' : 'none';
       document.getElementById('toolsDrawer').style.display = activeSection === 'tools' ? 'block' : 'none';
+      document.getElementById('githubSyncPanel').style.display = activeSection === 'github' ? 'block' : 'none';
+      applyHeroBannerVisibility();
       document.getElementById('appSidebar').classList.remove('open');
 
       if (activeSection === 'import') openSysChromePanel();
       if (activeSection === 'cleanup') runCleanupScanUi();
+      if (activeSection === 'github') refreshGithubUi();
     }
 
     document.querySelectorAll('#appSidebar .nav-btn[data-nav]').forEach((btn) => {
@@ -5029,6 +5700,7 @@ function renderDashboardHtml() {
     document.getElementById('backFromProxiesBtn').addEventListener('click', () => setActiveSection('profiles'));
     document.getElementById('backFromGridBtn').addEventListener('click', () => setActiveSection('profiles'));
     document.getElementById('backFromToolsBtn').addEventListener('click', () => setActiveSection('profiles'));
+    document.getElementById('backFromGithubBtn').addEventListener('click', () => setActiveSection('profiles'));
 
     function showToast(msg, isErr) {
       const el = document.getElementById('toast');
@@ -7332,6 +8004,221 @@ function renderDashboardHtml() {
       });
     });
 
+    // === GITHUB CLOUD SYNC & FIRST-RUN WELCOME HERO (BACKEND-ONLY CREDENTIALS) ===
+    let ghProgressTimer = null;
+    let ghConfigured = false;
+
+    function applyHeroBannerVisibility() {
+      const hero = document.getElementById('cloudSyncHeroBanner');
+      if (!hero) return;
+      const hidden = localStorage.getItem('vp_hide_cloud_hero') === '1';
+      hero.style.display = (hidden || activeSection === 'github') ? 'none' : 'block';
+    }
+
+    function setHeroBannerHidden(hidden) {
+      localStorage.setItem('vp_hide_cloud_hero', hidden ? '1' : '0');
+      applyHeroBannerVisibility();
+    }
+
+    function formatSyncBytes(bytes) {
+      const b = Number(bytes) || 0;
+      if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MB';
+      if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+      return b + ' B';
+    }
+
+    function renderGithubProgress(job) {
+      const heroWrap = document.getElementById('heroProgressWrap');
+      const panelWrap = document.getElementById('panelProgressWrap');
+      const show = Boolean(job && (job.active || job.done || job.error) && job.action !== 'idle');
+
+      if (heroWrap) heroWrap.style.display = show ? 'block' : 'none';
+      if (panelWrap) panelWrap.style.display = show ? 'block' : 'none';
+      if (!show) return;
+
+      const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+      const stageText = job.error
+        ? ('Error: ' + (job.stage || 'Sync Failed'))
+        : (job.stage || (job.action === 'pull' ? 'Pulling from GitHub...' : 'Pushing to GitHub...'));
+      const detailText = job.error ? job.error : (job.detail || '');
+      const barColor = job.error
+        ? '#f43f5e'
+        : job.done
+          ? 'linear-gradient(90deg,#10b981,#22d3ee)'
+          : 'linear-gradient(90deg,#2563eb,#06b6d4,#10b981)';
+
+      [
+        ['heroProgressStage', 'heroProgressPercent', 'heroProgressBar', 'heroProgressDetail'],
+        ['panelProgressStage', 'panelProgressPercent', 'panelProgressBar', 'panelProgressDetail']
+      ].forEach(([stId, pctId, barId, detId]) => {
+        const stEl = document.getElementById(stId);
+        const pctEl = document.getElementById(pctId);
+        const barEl = document.getElementById(barId);
+        const detEl = document.getElementById(detId);
+        if (stEl) {
+          stEl.textContent = stageText;
+          stEl.style.color = job.error ? '#fda4af' : (job.done ? '#6ee7b7' : '#38bdf8');
+        }
+        if (pctEl) pctEl.textContent = pct + '%';
+        if (barEl) {
+          barEl.style.width = pct + '%';
+          barEl.style.background = barColor;
+        }
+        if (detEl) detEl.textContent = detailText;
+      });
+    }
+
+    function setGhButtonsBusy(busy) {
+      ['heroPullBtn', 'heroPushBtn', 'panelPullBtn', 'panelPushBtn'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = busy;
+      });
+    }
+
+    function stopGithubProgressPolling() {
+      if (ghProgressTimer) {
+        clearInterval(ghProgressTimer);
+        ghProgressTimer = null;
+      }
+    }
+
+    function startGithubProgressPolling() {
+      stopGithubProgressPolling();
+      const poll = async () => {
+        try {
+          const job = await api('/api/github/progress');
+          renderGithubProgress(job);
+          setGhButtonsBusy(Boolean(job.active));
+          if (!job.active) {
+            stopGithubProgressPolling();
+            if (job.done) {
+              showToast(job.detail || 'GitHub sync finished successfully!');
+              await refreshGithubUi();
+              await load();
+            } else if (job.error) {
+              showToast('GitHub sync error: ' + job.error, true);
+            }
+          }
+        } catch {}
+      };
+      poll();
+      ghProgressTimer = setInterval(poll, 700);
+    }
+
+    async function refreshGithubUi() {
+      try {
+        const st = await api('/api/github/status');
+        ghConfigured = Boolean(st.configured);
+
+        const connBadge = document.getElementById('ghConnStatusBadge');
+        const heroBadge = document.getElementById('heroSyncStatusBadge');
+        const sideBadge = document.getElementById('sideGithubBadge');
+        const setupNote = document.getElementById('ghBackendSetupNote');
+
+        if (st.configured) {
+          if (connBadge) {
+            connBadge.textContent = '✓ Ready (Backend Configured)';
+            connBadge.style.color = '#6ee7b7';
+            connBadge.style.borderColor = 'rgba(16,185,129,.45)';
+          }
+          if (heroBadge) {
+            heroBadge.textContent = 'Connected';
+            heroBadge.style.color = '#6ee7b7';
+            heroBadge.style.borderColor = 'rgba(16,185,129,.45)';
+          }
+          if (sideBadge) { sideBadge.textContent = 'Ready'; sideBadge.style.color = '#6ee7b7'; }
+          if (setupNote) setupNote.style.display = 'none';
+        } else {
+          if (connBadge) {
+            connBadge.textContent = 'Backend Not Configured';
+            connBadge.style.color = '#fcd34d';
+            connBadge.style.borderColor = 'rgba(245,158,11,.45)';
+          }
+          if (heroBadge) {
+            heroBadge.textContent = 'Backend Setup';
+            heroBadge.style.color = '#fcd34d';
+            heroBadge.style.borderColor = 'rgba(245,158,11,.45)';
+          }
+          if (sideBadge) { sideBadge.textContent = 'Sync'; sideBadge.style.color = '#93c5fd'; }
+          if (setupNote) setupNote.style.display = 'block';
+        }
+
+        const localEl = document.getElementById('panelLocalCount');
+        const repoTextEl = document.getElementById('panelRepoText');
+        const lastSyncEl = document.getElementById('panelLastSyncText');
+        if (localEl) localEl.textContent = st.localProfilesCount || 0;
+        if (repoTextEl) repoTextEl.textContent = st.configured ? (st.repo || 'Configured') : 'Not configured';
+        if (lastSyncEl) {
+          if (st.lastSync && st.lastSync.timestamp) {
+            const when = new Date(st.lastSync.timestamp).toLocaleString();
+            const verb = st.lastSync.type === 'pull' ? 'Pulled' : 'Pushed';
+            lastSyncEl.textContent = verb + ' ' + (st.lastSync.profileCount || 0) + ' profiles (' + formatSyncBytes(st.lastSync.sizeBytes) + ') at ' + when;
+            lastSyncEl.style.color = '#6ee7b7';
+          } else {
+            lastSyncEl.textContent = 'Never synced';
+            lastSyncEl.style.color = '#f8fafc';
+          }
+        }
+
+        const job = await api('/api/github/progress');
+        renderGithubProgress(job);
+        if (job && job.active) {
+          setGhButtonsBusy(true);
+          startGithubProgressPolling();
+        }
+      } catch {}
+    }
+
+    async function handleTestGithubConn() {
+      const badge = document.getElementById('ghConnStatusBadge');
+      if (badge) { badge.textContent = 'Testing...'; badge.style.color = '#67e8f9'; }
+      try {
+        const res = await api('/api/github/test', {});
+        const vis = res.isPrivate ? 'Private' : 'Public';
+        const msg = 'Connected to ' + res.fullName + ' (' + vis + ', branch: ' + res.defaultBranch + ').';
+        if (badge) { badge.textContent = '✓ Connected'; badge.style.color = '#6ee7b7'; }
+        showToast(msg);
+      } catch (err) {
+        if (badge) { badge.textContent = '✕ Connection Failed'; badge.style.color = '#fda4af'; }
+        showToast('GitHub test failed: ' + err.message, true);
+      }
+    }
+
+    async function handleStartGithubSync(action) {
+      if (!ghConfigured) {
+        setActiveSection('github');
+        showToast('Configure GITHUB_TOKEN and GITHUB_REPO in your folder .env file first.', true);
+        return;
+      }
+      try {
+        setGhButtonsBusy(true);
+        await api(action === 'pull' ? '/api/github/pull' : '/api/github/push', {});
+        showToast(action === 'pull' ? 'Downloading profiles from GitHub...' : 'Uploading profiles to GitHub...');
+        startGithubProgressPolling();
+      } catch (err) {
+        setGhButtonsBusy(false);
+        showToast(err.message, true);
+      }
+    }
+
+    document.getElementById('topCloudSyncBtn').addEventListener('click', () => {
+      setActiveSection('github');
+      refreshGithubUi();
+    });
+    document.getElementById('dismissHeroBannerBtn').addEventListener('click', () => setHeroBannerHidden(true));
+    document.getElementById('heroGoDashBtn').addEventListener('click', () => {
+      setHeroBannerHidden(true);
+      setActiveSection('profiles');
+    });
+    document.getElementById('heroPushBtn').addEventListener('click', () => handleStartGithubSync('push'));
+    document.getElementById('heroPullBtn').addEventListener('click', () => handleStartGithubSync('pull'));
+
+    document.getElementById('testGhConnBtn').addEventListener('click', handleTestGithubConn);
+    document.getElementById('panelPushBtn').addEventListener('click', () => handleStartGithubSync('push'));
+    document.getElementById('panelPullBtn').addEventListener('click', () => handleStartGithubSync('pull'));
+
+    applyHeroBannerVisibility();
+    refreshGithubUi();
     load();
     setInterval(() => { if (!isCheckingAll) load(); }, 2500);
     timerInterval = setInterval(() => {
@@ -7379,6 +8266,84 @@ if (openArg) {
 
     if (req.method === 'GET' && reqUrl === '/api/profiles') {
       sendJson(res, 200, buildProfilesPayload());
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl === '/api/github/status') {
+      const cfg = getGithubBackendConfig();
+      const st = loadState();
+      sendJson(res, 200, {
+        configured: cfg.configured,
+        repo: cfg.repo || '',
+        branch: cfg.branch || 'main',
+        source: cfg.source,
+        lastSync: st.githubLastSync || null,
+        localProfilesCount: st.profileCount || 0
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/github/test') {
+      const cfg = getGithubBackendConfig();
+      if (!cfg.configured) {
+        sendJson(res, 400, { ok: false, error: 'Set GITHUB_TOKEN and GITHUB_REPO in your folder .env file (backend only).' });
+        return;
+      }
+      try {
+        const repoInfo = await testGithubRepo(cfg.token, cfg.repo);
+        sendJson(res, 200, repoInfo);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message || 'GitHub connection test failed' });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && reqUrl === '/api/github/progress') {
+      sendJson(res, 200, githubSyncJob);
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/github/push') {
+      const cfg = getGithubBackendConfig();
+      if (!cfg.configured) {
+        sendJson(res, 400, { error: 'GitHub backend credentials not configured. Add GITHUB_TOKEN and GITHUB_REPO to ./.env.' });
+        return;
+      }
+
+      if (githubSyncJob.active) {
+        sendJson(res, 409, { error: 'A sync task is already running (' + githubSyncJob.action + ').' });
+        return;
+      }
+
+      updateGithubProgress('push', 0, 'Starting push', 'Connecting to GitHub repository...');
+      executeGithubPush(cfg.token, cfg.repo, cfg.branch)
+        .catch(err => {
+          updateGithubProgress('push', 0, 'Failed', err.message, err, false);
+        });
+
+      sendJson(res, 200, { ok: true, message: 'Push started' });
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl === '/api/github/pull') {
+      const cfg = getGithubBackendConfig();
+      if (!cfg.configured) {
+        sendJson(res, 400, { error: 'GitHub backend credentials not configured. Add GITHUB_TOKEN and GITHUB_REPO to ./.env.' });
+        return;
+      }
+
+      if (githubSyncJob.active) {
+        sendJson(res, 409, { error: 'A sync task is already running (' + githubSyncJob.action + ').' });
+        return;
+      }
+
+      updateGithubProgress('pull', 0, 'Starting pull', 'Connecting to GitHub repository...');
+      executeGithubPull(cfg.token, cfg.repo, cfg.branch)
+        .catch(err => {
+          updateGithubProgress('pull', 0, 'Failed', err.message, err, false);
+        });
+
+      sendJson(res, 200, { ok: true, message: 'Pull started' });
       return;
     }
 

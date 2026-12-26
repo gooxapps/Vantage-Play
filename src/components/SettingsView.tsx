@@ -13,6 +13,7 @@ import {
   Activity 
 } from 'lucide-react';
 import { AppSettings, Player, ConnectedChannel } from '../types';
+import { GithubSyncPanel } from './GithubSyncPanel';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -320,6 +321,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       </form>
+
+      {/* GitHub Cloud Sync & Config Backup */}
+      <GithubSyncPanel
+        playerCount={players.length}
+        channelCount={channels.length}
+      />
 
       {/* 4. Diagnostics Section */}
       <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-4">

@@ -27,6 +27,7 @@ import {
   parseBrowserProfileFiles,
   SubAccountScanReport
 } from '../utils/profileAccountParser';
+import { GithubSyncPanel } from './GithubSyncPanel';
 
 interface DownloadsViewProps {
   proxies: ProxyItem[];
@@ -373,8 +374,8 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                   Paste a link, pick 2–100 profiles, stagger opens every 2–3s &amp; fit up to 100 resizable Android screens in one grid.
                 </div>
                 <div className="bg-slate-900/80 border border-slate-800 rounded-xl px-3 py-2 text-[11px] text-slate-300">
-                  <strong className="text-white block">Leak Alarm &amp; Live Controls</strong>
-                  Audible "pam-pam" chime on real IP leaks, stop/close one-by-one or instant, pause/play all, and clear cache live while playing.
+                  <strong className="text-white block">GitHub Cloud Sync &amp; Multi-PC Pull</strong>
+                  First-run Pull/Push screen lets another PC download all profiles, cookies &amp; proxies with a live progress bar (cache skipped).
                 </div>
               </div>
             </div>
@@ -449,6 +450,13 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
           </span>
         </div>
       </div>
+
+      {/* GitHub Cloud Sync & Config Backup */}
+      <GithubSyncPanel
+        compact
+        playerCount={playerCount}
+        proxyCount={usableProxies.length}
+      />
 
       {/* Auto-Detection Sub-Account & Duplicate Parser */}
       <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-4">

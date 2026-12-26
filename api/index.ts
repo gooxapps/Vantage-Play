@@ -1326,9 +1326,20 @@ node "./server.mjs"
         ''
       ].join('\n');
 
+      const envExample = [
+        '# Vantage Play Portable Profile Manager — Backend Cloud Sync Config',
+        '# Rename this file to .env on your PC. Never commit .env or share your token.',
+        '# Credentials stay strictly on your local backend and never appear on the dashboard.',
+        'GITHUB_TOKEN=',
+        'GITHUB_REPO=',
+        'GITHUB_BRANCH=main',
+        ''
+      ].join('\n');
+
       const zipBuf = buildZipBuffer([
         { name: 'vantage-profile-manager/server.mjs', data: Buffer.from(serverScript, 'utf8'), mode: 0o755 },
         { name: 'vantage-profile-manager/proxies.json', data: Buffer.from(proxiesJson, 'utf8') },
+        { name: 'vantage-profile-manager/.env.example', data: Buffer.from(envExample, 'utf8') },
         { name: 'vantage-profile-manager/Start-Profile-Manager.sh', data: Buffer.from(startSh, 'utf8'), mode: 0o755 },
         { name: 'vantage-profile-manager/Vantage-Profile-Manager.desktop', data: Buffer.from(startDesktop, 'utf8'), mode: 0o755 },
         { name: 'vantage-profile-manager/Start-Profile-Manager.command', data: Buffer.from(startCommand, 'utf8'), mode: 0o755 },
@@ -1355,6 +1366,158 @@ node "./server.mjs"
       res.send(buf);
     } catch (e: any) {
       res.status(500).json({ error: e.message || 'Failed to generate server.mjs.' });
+    }
+  });
+
+  // Backend-only GitHub Cloud Sync proxy routes (credentials strictly in server env)
+  const GITHUB_CONFIG_PATH = 'vantage-web-config.json';
+
+  const getServerGithubConfig = () => {
+    const token = String(process.env.GITHUB_TOKEN || '').trim();
+    const rawRepo = String(process.env.GITHUB_REPO || '').trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/^\/+|\/+$/g, '');
+    const parts = rawRepo.split('/').filter(Boolean);
+    const owner = parts[0] || '';
+    const repo = parts[1] || '';
+    const branch = String(process.env.GITHUB_BRANCH || 'main').trim() || 'main';
+    return {
+      token,
+      owner,
+      repo,
+      fullRepo: owner && repo ? `${owner}/${repo}` : '',
+      branch,
+      configured: Boolean(token && owner && repo)
+    };
+  };
+
+  const serverGithubFetch = async (urlPath: string, token: string, init: RequestInit = {}) => {
+    const response = await fetch(`https://api.github.com${urlPath}`, {
+      ...init,
+      headers: {
+        'User-Agent': 'VantagePlay-Web/1.0',
+        Accept: 'application/vnd.github.v3+json',
+        Authorization: `Bearer ${token}`,
+        ...(init.headers || {})
+      }
+    });
+    const text = await response.text();
+    let json: any = null;
+    try { json = text ? JSON.parse(text) : null; } catch {}
+    if (!response.ok) {
+      throw new Error(json?.message || `GitHub HTTP ${response.status}`);
+    }
+    return json;
+  };
+
+  app.get('/api/github/status', (_req, res) => {
+    const cfg = getServerGithubConfig();
+    res.json({
+      configured: cfg.configured,
+      repo: cfg.fullRepo || '',
+      branch: cfg.branch
+    });
+  });
+
+  app.post('/api/github/test', async (_req, res) => {
+    const cfg = getServerGithubConfig();
+    if (!cfg.configured) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Set GITHUB_TOKEN and GITHUB_REPO in your server environment variables.'
+      });
+    }
+    try {
+      const data = await serverGithubFetch(
+        `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}`,
+        cfg.token
+      );
+      res.json({
+        ok: true,
+        fullName: data.full_name,
+        isPrivate: Boolean(data.private),
+        defaultBranch: data.default_branch || 'main'
+      });
+    } catch (e: any) {
+      res.status(400).json({ ok: false, error: e?.message || 'GitHub connection test failed.' });
+    }
+  });
+
+  app.post('/api/github/push', async (req, res) => {
+    const cfg = getServerGithubConfig();
+    if (!cfg.configured) {
+      return res.status(400).json({
+        error: 'GitHub backend credentials are not configured on the server.'
+      });
+    }
+    try {
+      const snapshot = req.body?.snapshot;
+      if (!snapshot || typeof snapshot !== 'object') {
+        return res.status(400).json({ error: 'Missing configuration snapshot.' });
+      }
+      const jsonText = JSON.stringify(snapshot, null, 2);
+      const encoded = Buffer.from(jsonText, 'utf8').toString('base64');
+
+      let existingSha: string | undefined;
+      try {
+        const existing = await serverGithubFetch(
+          `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/contents/${GITHUB_CONFIG_PATH}?ref=${encodeURIComponent(cfg.branch)}`,
+          cfg.token
+        );
+        if (existing?.sha) existingSha = existing.sha;
+      } catch {}
+
+      await serverGithubFetch(
+        `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/contents/${GITHUB_CONFIG_PATH}`,
+        cfg.token,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: 'Vantage Play web config sync [skip ci]',
+            content: encoded,
+            branch: cfg.branch,
+            ...(existingSha ? { sha: existingSha } : {})
+          })
+        }
+      );
+
+      res.json({
+        ok: true,
+        repo: cfg.fullRepo,
+        sizeBytes: Buffer.byteLength(jsonText, 'utf8')
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'GitHub push failed.' });
+    }
+  });
+
+  app.post('/api/github/pull', async (_req, res) => {
+    const cfg = getServerGithubConfig();
+    if (!cfg.configured) {
+      return res.status(400).json({
+        error: 'GitHub backend credentials are not configured on the server.'
+      });
+    }
+    try {
+      const fileRes = await serverGithubFetch(
+        `/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/contents/${GITHUB_CONFIG_PATH}?ref=${encodeURIComponent(cfg.branch)}`,
+        cfg.token
+      );
+      if (!fileRes?.content) {
+        return res.status(404).json({ error: `No ${GITHUB_CONFIG_PATH} backup found in repository.` });
+      }
+      const decoded = Buffer.from(String(fileRes.content).replace(/\s+/g, ''), 'base64').toString('utf8');
+      const snapshot = JSON.parse(decoded);
+      res.json({
+        ok: true,
+        repo: cfg.fullRepo,
+        sizeBytes: Buffer.byteLength(decoded, 'utf8'),
+        snapshot
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || 'GitHub pull failed.' });
     }
   });
 
